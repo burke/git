@@ -161,6 +161,7 @@ int cmd_fast_export(int argc, const char **argv, const char *prefix, struct repo
 int cmd_fast_import(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_fetch(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_fetch_pack(int argc, const char **argv, const char *prefix, struct repository *repo);
+int cmd_follow_replica(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_fmt_merge_msg(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_for_each_ref(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_for_each_repo(int argc, const char **argv, const char *prefix, struct repository *repo);
@@ -215,6 +216,7 @@ int cmd_refs(int argc, const char **argv, const char *prefix, struct repository 
 int cmd_remote(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_remote_ext(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_remote_fd(int argc, const char **argv, const char *prefix, struct repository *repo);
+int cmd_replicate(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_repack(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_replay(int argc, const char **argv, const char *prefix, struct repository *repo);
 int cmd_repo(int argc, const char **argv, const char *prefix, struct repository *repo);
