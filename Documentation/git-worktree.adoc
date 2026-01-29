@@ -10,7 +10,7 @@ SYNOPSIS
 --------
 [synopsis]
 git worktree add [-f] [--detach] [--checkout] [--lock [--reason <string>]]
-		 [--orphan] [(-b | -B) <new-branch>] <path> [<commit-ish>]
+		 [--orphan] [(-b | -B) <new-branch>] [--name <name>] <path> [<commit-ish>]
 git worktree list [-v | --porcelain [-z]]
 git worktree lock [--reason <string>] <worktree>
 git worktree move <worktree> <new-path>
@@ -226,6 +226,13 @@ This can also be set up as the default behaviour by using the
 +
 With `repair`, the linking files will be updated if there's an absolute/relative
 mismatch, even if the links are correct.
+
+`--name <name>`::
+	With `add`, specify a name for the worktree's administrative directory
+	in `$GIT_DIR/worktrees`, instead of deriving it from the worktree's
+	path.  The name is sanitized to be usable as a refname component.
+	If a worktree with the specified name already exists, the command
+	will fail rather than auto-incrementing the name.
 
 `--track`::
 `--no-track`::

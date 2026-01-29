@@ -1252,4 +1252,30 @@ test_expect_success 'relative worktree sets extension config' '
 	test_cmp_config -C repo true extensions.relativeworktrees
 '
 
+test_expect_success '"add --name" uses specified name for worktree directory' '
+	test_when_finished "git worktree remove wt-named" &&
+	git worktree add --detach --name my-custom-name wt-named &&
+	test_path_is_dir .git/worktrees/my-custom-name &&
+	test_path_is_file .git/worktrees/my-custom-name/gitdir
+'
+
+test_expect_success '"add --name" sanitizes the name' '
+	test_when_finished "git worktree remove wt-sanitize" &&
+	git worktree add --detach --name "foo..bar" wt-sanitize &&
+	test_path_is_dir .git/worktrees/foo.bar
+'
+
+test_expect_success '"add --name" fails if name already exists' '
+	test_when_finished "git worktree remove wt-first wt-second || true" &&
+	git worktree add --detach --name duplicate-name wt-first &&
+	test_must_fail git worktree add --detach --name duplicate-name wt-second 2>err &&
+	grep "could not create directory" err
+'
+
+test_expect_success '"add --name" sanitizes special characters' '
+	test_when_finished "git worktree remove wt-special" &&
+	git worktree add --detach --name "a*b?c" wt-special &&
+	test_path_is_dir .git/worktrees/a-b-c
+'
+
 test_done

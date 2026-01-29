@@ -30,7 +30,7 @@
 
 #define BUILTIN_WORKTREE_ADD_USAGE \
 	N_("git worktree add [-f] [--detach] [--checkout] [--lock [--reason <string>]]\n" \
-	   "                 [--orphan] [(-b | -B) <new-branch>] <path> [<commit-ish>]")
+	   "                 [--orphan] [(-b | -B) <new-branch>] [--name <name>] <path> [<commit-ish>]")
 
 #define BUILTIN_WORKTREE_LIST_USAGE \
 	N_("git worktree list [-v | --porcelain [-z]]")
@@ -124,6 +124,7 @@ struct add_opts {
 	int orphan;
 	int relative_paths;
 	const char *keep_locked;
+	const char *name;
 };
 
 static int show_only;
@@ -457,11 +458,15 @@ static int add_worktree(const char *path, const char *refname,
 	if (!commit && !opts->orphan)
 		die(_("invalid reference: %s"), refname);
 
-	name = worktree_basename(path, &len);
-	strbuf_add(&sb, name, path + len - name);
+	if (opts->name) {
+		strbuf_addstr(&sb, opts->name);
+	} else {
+		name = worktree_basename(path, &len);
+		strbuf_add(&sb, name, path + len - name);
+	}
 	sanitize_refname_component(sb.buf, &sb_name);
 	if (!sb_name.len)
-		BUG("How come '%s' becomes empty after sanitization?", sb.buf);
+		die(_("worktree name '%s' is not valid after sanitization"), sb.buf);
 	strbuf_reset(&sb);
 	name = sb_name.buf;
 	repo_git_path_replace(the_repository, &sb_repo, "worktrees/%s", name);
@@ -470,15 +475,25 @@ static int add_worktree(const char *path, const char *refname,
 		die_errno(_("could not create leading directories of '%s'"),
 			  sb_repo.buf);
 
-	while (mkdir(sb_repo.buf, 0777)) {
-		counter++;
-		if ((errno != EEXIST) || !counter /* overflow */)
+	if (opts->name) {
+		/*
+		 * User explicitly specified worktree name; do not
+		 * auto-increment if a worktree with this name exists.
+		 */
+		if (mkdir(sb_repo.buf, 0777))
 			die_errno(_("could not create directory of '%s'"),
 				  sb_repo.buf);
-		strbuf_setlen(&sb_repo, len);
-		strbuf_addf(&sb_repo, "%d", counter);
+	} else {
+		while (mkdir(sb_repo.buf, 0777)) {
+			counter++;
+			if ((errno != EEXIST) || !counter /* overflow */)
+				die_errno(_("could not create directory of '%s'"),
+					  sb_repo.buf);
+			strbuf_setlen(&sb_repo, len);
+			strbuf_addf(&sb_repo, "%d", counter);
+		}
+		name = strrchr(sb_repo.buf, '/') + 1;
 	}
-	name = strrchr(sb_repo.buf, '/') + 1;
 
 	junk_pid = getpid();
 	atexit(remove_junk);
@@ -805,6 +820,8 @@ static int add(int ac, const char **av, const char *prefix,
 			 N_("try to match the new branch name with a remote-tracking branch")),
 		OPT_BOOL(0, "relative-paths", &opts.relative_paths,
 			 N_("use relative paths for worktrees")),
+		OPT_STRING(0, "name", &opts.name, N_("name"),
+			   N_("use <name> for worktree directory in $GIT_DIR/worktrees")),
 		OPT_END()
 	};
 	int ret;
