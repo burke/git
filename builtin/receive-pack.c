@@ -1,6 +1,8 @@
 #define USE_THE_REPOSITORY_VARIABLE
 #define DISABLE_SIGN_COMPARE_WARNINGS
 
+#include <sys/file.h>
+
 #include "builtin.h"
 #include "abspath.h"
 
@@ -82,6 +84,8 @@ static int auto_update_server_info;
 static int auto_gc = 1;
 static int reject_thin;
 static int skip_connectivity_check;
+static char *replicate_capture_dir;
+static char *replicate_lock_file;
 static int stateless_rpc;
 static const char *service_dir;
 static const char *head_name;
@@ -268,6 +272,12 @@ static int receive_pack_config(const char *var, const char *value,
 		proc_receive_ref_append(value);
 		return 0;
 	}
+
+	if (!strcmp(var, "replicate.capturedir"))
+		return git_config_pathname(&replicate_capture_dir, var, value);
+
+	if (!strcmp(var, "replicate.lockfile"))
+		return git_config_pathname(&replicate_lock_file, var, value);
 
 	if (strcmp(var, "transfer.advertisesid") == 0) {
 		advertise_sid = git_config_bool(var, value);
@@ -2282,6 +2292,27 @@ static const char *parse_pack_header(struct pack_header *hdr)
 
 static struct tempfile *pack_lockfile;
 
+static char *replicate_pack_hash_from_lockfile(const char *lockfile)
+{
+	const char *base;
+	const char *hash;
+	size_t len;
+
+	if (!lockfile)
+		return NULL;
+
+	base = find_last_dir_sep(lockfile);
+	base = base ? base + 1 : lockfile;
+	if (!skip_prefix(base, "pack-", &hash))
+		return NULL;
+	if (!strip_suffix(hash, ".keep", &len))
+		return NULL;
+	if (len != the_hash_algo->hexsz)
+		return NULL;
+
+	return xmemdupz(hash, len);
+}
+
 static void push_header_arg(struct strvec *args, struct pack_header *hdr)
 {
 	strvec_pushf(args, "--pack_header=%"PRIu32",%"PRIu32,
@@ -2380,6 +2411,13 @@ static const char *unpack(int err_fd, struct shallow_info *si)
 
 		lockfile = index_pack_lockfile(the_repository, child.out, NULL);
 		if (lockfile) {
+			if (replicate_capture_dir) {
+				char *pack_hash = replicate_pack_hash_from_lockfile(lockfile);
+				if (pack_hash) {
+					setenv("GIT_REPLICATE_PACK_HASH", pack_hash, 1);
+					free(pack_hash);
+				}
+			}
 			pack_lockfile = register_tempfile(lockfile);
 			free(lockfile);
 		}
@@ -2613,6 +2651,10 @@ int cmd_receive_pack(int argc,
 		die("'%s' does not appear to be a git repository", service_dir);
 
 	repo_config(the_repository, receive_pack_config, NULL);
+	if (replicate_capture_dir) {
+		setenv("GIT_REPLICATE_CAPTURE_DIR", replicate_capture_dir, 1);
+		unsetenv("GIT_REPLICATE_PACK_HASH");
+	}
 	if (cert_nonce_seed)
 		push_cert_nonce = prepare_push_cert_nonce(service_dir, time(NULL));
 
@@ -2656,6 +2698,7 @@ int cmd_receive_pack(int argc,
 	if ((commands = read_head_info(&reader, &shallow))) {
 		const char *unpack_status = NULL;
 		struct string_list push_options = STRING_LIST_INIT_DUP;
+		int replicate_lock_fd = -1;
 
 		if (use_push_options)
 			read_push_options(&reader, &push_options);
@@ -2673,6 +2716,16 @@ int cmd_receive_pack(int argc,
 			update_shallow_info(commands, &si, &ref);
 		}
 		use_keepalive = KEEPALIVE_ALWAYS;
+		if (replicate_capture_dir && replicate_lock_file) {
+			replicate_lock_fd = open(replicate_lock_file,
+						 O_RDONLY | O_CREAT,
+						 0644);
+			if (replicate_lock_fd < 0)
+				die_errno("cannot open '%s'", replicate_lock_file);
+			if (flock(replicate_lock_fd, LOCK_SH) < 0)
+				die_errno("cannot acquire shared lock on '%s'",
+					  replicate_lock_file);
+		}
 		execute_commands(commands, unpack_status, &si,
 				 &push_options);
 		delete_tempfile(&pack_lockfile);
@@ -2685,6 +2738,8 @@ int cmd_receive_pack(int argc,
 		run_receive_hook(commands, "post-receive", 1,
 				 &push_options);
 		run_update_post_hook(commands);
+		if (replicate_lock_fd >= 0)
+			close(replicate_lock_fd);
 		free_commands(commands);
 		string_list_clear(&push_options, 0);
 		if (auto_gc) {

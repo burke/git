@@ -5,6 +5,8 @@
 #define USE_THE_REPOSITORY_VARIABLE
 #define DISABLE_SIGN_COMPARE_WARNINGS
 
+#include <sys/file.h>
+
 #include "builtin.h"
 #include "advice.h"
 #include "config.h"
@@ -22,6 +24,7 @@
 #include "remote.h"
 #include "transport.h"
 #include "run-command.h"
+#include "hook.h"
 #include "parse-options.h"
 #include "sigchain.h"
 #include "submodule-config.h"
@@ -100,6 +103,8 @@ static struct refspec refmap = REFSPEC_INIT_FETCH;
 static struct list_objects_filter_options filter_options = LIST_OBJECTS_FILTER_INIT;
 static struct string_list server_options = STRING_LIST_INIT_DUP;
 static struct string_list negotiation_tip = STRING_LIST_INIT_NODUP;
+static char *replicate_capture_dir;
+static char *replicate_lock_file;
 
 struct fetch_config {
 	enum display_format display_format;
@@ -173,7 +178,77 @@ static int git_fetch_config(const char *k, const char *v,
 			    "fetch.output", v);
 	}
 
+	if (!strcmp(k, "replicate.capturedir"))
+		return git_config_pathname(&replicate_capture_dir, k, v);
+
+	if (!strcmp(k, "replicate.lockfile"))
+		return git_config_pathname(&replicate_lock_file, k, v);
+
 	return git_default_config(k, v, ctx, cb);
+}
+
+static char *replicate_pack_hash_from_lockfile(const char *lockfile)
+{
+	const char *base;
+	const char *hash;
+	size_t len;
+
+	if (!lockfile)
+		return NULL;
+
+	base = find_last_dir_sep(lockfile);
+	base = base ? base + 1 : lockfile;
+	if (!skip_prefix(base, "pack-", &hash))
+		return NULL;
+	if (!strip_suffix(hash, ".keep", &len))
+		return NULL;
+	if (len != the_hash_algo->hexsz)
+		return NULL;
+
+	return xmemdupz(hash, len);
+}
+
+static void replicate_append_update(struct strbuf *input,
+				    const struct object_id *old_oid,
+				    const struct object_id *new_oid,
+				    const char *refname)
+{
+	strbuf_addf(input, "%s %s %s\n",
+		    oid_to_hex(old_oid), oid_to_hex(new_oid), refname);
+}
+
+static int run_post_fetch_hook(const struct strbuf *input)
+{
+	struct child_process proc = CHILD_PROCESS_INIT;
+	const char *hook_path;
+	int status;
+
+	if (!input->len)
+		return 0;
+
+	hook_path = find_hook(the_repository, "post-fetch");
+	if (!hook_path)
+		return 0;
+
+	strvec_push(&proc.args, hook_path);
+	proc.in = -1;
+	proc.stdout_to_stderr = 1;
+	proc.trace2_hook_name = "post-fetch";
+
+	status = start_command(&proc);
+	if (status)
+		return status;
+
+	sigchain_push(SIGPIPE, SIG_IGN);
+	if (write_in_full(proc.in, input->buf, input->len) < 0)
+		status = 1;
+	close(proc.in);
+	sigchain_pop(SIGPIPE);
+
+	if (finish_command(&proc))
+		status = 1;
+
+	return status;
 }
 
 static int parse_refmap_arg(const struct option *opt, const char *arg, int unset)
@@ -1300,7 +1375,8 @@ static int fetch_and_consume_refs(struct display_state *display_state,
 				  struct ref_transaction *transaction,
 				  struct ref *ref_map,
 				  struct fetch_head *fetch_head,
-				  const struct fetch_config *config)
+				  const struct fetch_config *config,
+				  char **pack_hash)
 {
 	int connectivity_checked = 1;
 	int ret;
@@ -1325,6 +1401,10 @@ static int fetch_and_consume_refs(struct display_state *display_state,
 				 transaction, ref_map, fetch_head, config);
 	trace2_region_leave("fetch", "consume_refs", the_repository);
 
+	if (pack_hash && transport->pack_lockfiles.nr > 0)
+		*pack_hash = replicate_pack_hash_from_lockfile(
+			transport->pack_lockfiles.items[0].string);
+
 out:
 	transport_unlock_pack(transport, 0);
 	return ret;
@@ -1333,7 +1413,8 @@ out:
 static int prune_refs(struct display_state *display_state,
 		      struct refspec *rs,
 		      struct ref_transaction *transaction,
-		      struct ref *ref_map)
+		      struct ref *ref_map,
+		      struct strbuf *replicate_hook_input)
 {
 	int result = 0;
 	struct ref *ref, *stale_refs = get_stale_heads(rs, ref_map);
@@ -1356,6 +1437,12 @@ static int prune_refs(struct display_state *display_state,
 						  "fetch: prune", &refnames,
 						  0);
 		}
+	}
+
+	if (!result && !dry_run && replicate_hook_input) {
+		for (ref = stale_refs; ref; ref = ref->next)
+			replicate_append_update(replicate_hook_input, &ref->new_oid,
+						null_oid(the_hash_algo), ref->name);
 	}
 
 	if (verbosity >= 0) {
@@ -1515,7 +1602,7 @@ static int backfill_tags(struct display_state *display_state,
 	transport_set_option(transport, TRANS_OPT_DEPTH, "0");
 	transport_set_option(transport, TRANS_OPT_DEEPEN_RELATIVE, NULL);
 	retcode = fetch_and_consume_refs(display_state, transport, transaction, ref_map,
-					 fetch_head, config);
+					 fetch_head, config, NULL);
 
 	if (gsecondary) {
 		transport_disconnect(gsecondary);
@@ -1695,6 +1782,9 @@ static int do_fetch(struct transport *transport,
 		TRANSPORT_LS_REFS_OPTIONS_INIT;
 	struct fetch_head fetch_head = { 0 };
 	struct strbuf err = STRBUF_INIT;
+	struct strbuf replicate_hook_input = STRBUF_INIT;
+	char *replicate_pack_hash = NULL;
+	int replicate_lock_fd = -1;
 	int do_set_head = 0;
 
 	if (tags == TAGS_DEFAULT) {
@@ -1792,10 +1882,12 @@ static int do_fetch(struct transport *transport,
 		 * don't care whether --tags was specified.
 		 */
 		if (rs->nr) {
-			retcode = prune_refs(&display_state, rs, transaction, ref_map);
+			retcode = prune_refs(&display_state, rs, transaction, ref_map,
+					    replicate_capture_dir ? &replicate_hook_input : NULL);
 		} else {
 			retcode = prune_refs(&display_state, &transport->remote->fetch,
-					     transaction, ref_map);
+					     transaction, ref_map,
+					     replicate_capture_dir ? &replicate_hook_input : NULL);
 		}
 		if (retcode != 0)
 			retcode = 1;
@@ -1820,7 +1912,7 @@ static int do_fetch(struct transport *transport,
 	}
 
 	if (fetch_and_consume_refs(&display_state, transport, transaction, ref_map,
-				   &fetch_head, config)) {
+				   &fetch_head, config, &replicate_pack_hash)) {
 		retcode = 1;
 		goto cleanup;
 	}
@@ -1853,6 +1945,32 @@ static int do_fetch(struct transport *transport,
 	if (retcode)
 		goto cleanup;
 
+	if (replicate_capture_dir) {
+		struct ref *rm;
+
+		for (rm = ref_map; rm; rm = rm->next) {
+			if (!rm->peer_ref)
+				continue;
+			if (oideq(&rm->peer_ref->old_oid, &rm->old_oid))
+				continue;
+			replicate_append_update(&replicate_hook_input,
+						&rm->peer_ref->old_oid,
+						&rm->old_oid,
+						rm->peer_ref->name);
+		}
+
+		if (replicate_hook_input.len && replicate_lock_file) {
+			replicate_lock_fd = open(replicate_lock_file,
+						 O_RDONLY | O_CREAT,
+						 0644);
+			if (replicate_lock_fd < 0)
+				die_errno("cannot open '%s'", replicate_lock_file);
+			if (flock(replicate_lock_fd, LOCK_EX) < 0)
+				die_errno("cannot acquire exclusive lock on '%s'",
+					  replicate_lock_file);
+		}
+	}
+
 	retcode = ref_transaction_commit(transaction, &err);
 	if (retcode) {
 		/*
@@ -1882,6 +2000,26 @@ static int do_fetch(struct transport *transport,
 	}
 
 	commit_fetch_head(&fetch_head);
+
+	if (replicate_capture_dir && replicate_hook_input.len) {
+		setenv("GIT_REPLICATE_CAPTURE_DIR", replicate_capture_dir, 1);
+		if (replicate_pack_hash)
+			setenv("GIT_REPLICATE_PACK_HASH", replicate_pack_hash, 1);
+		else
+			unsetenv("GIT_REPLICATE_PACK_HASH");
+
+		if (run_post_fetch_hook(&replicate_hook_input)) {
+			retcode = 1;
+			ref_transaction_free(transaction);
+			transaction = NULL;
+			goto cleanup;
+		}
+	}
+
+	if (replicate_lock_fd >= 0) {
+		close(replicate_lock_fd);
+		replicate_lock_fd = -1;
+	}
 
 	if (set_upstream) {
 		struct branch *branch = branch_get("HEAD");
@@ -1955,6 +2093,11 @@ cleanup:
 			error("%s", err.buf);
 		transaction = NULL;
 	}
+
+	if (replicate_lock_fd >= 0)
+		close(replicate_lock_fd);
+	free(replicate_pack_hash);
+	strbuf_release(&replicate_hook_input);
 
 	if (transaction)
 		ref_transaction_free(transaction);
