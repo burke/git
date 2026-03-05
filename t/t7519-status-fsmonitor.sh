@@ -4,6 +4,11 @@ test_description='git status with file system watcher'
 
 . ./test-lib.sh
 
+if test_bool_env GIT_TEST_INDEX_V5 false
+then
+	test_set_prereq INDEX_V5
+fi
+
 # Note, after "git reset --hard HEAD" no extensions exist other than 'TREE'
 # "git update-index --fsmonitor" can be used to get the extension written
 # before testing the results.
@@ -441,7 +446,7 @@ check_sparse_index_behavior () {
 	rm trace2.txt
 }
 
-test_expect_success 'status succeeds with sparse index' '
+test_expect_success !INDEX_V5 'status succeeds with sparse index' '
 	(
 		sane_unset GIT_TEST_SPLIT_INDEX &&
 

@@ -7,6 +7,12 @@ test_description='racy split index'
 
 . ./test-lib.sh
 
+if test_bool_env GIT_TEST_INDEX_V5 false
+then
+	skip_all='split index is incompatible with index v5'
+	test_done
+fi
+
 test_expect_success 'setup' '
 	# Only split the index when the test explicitly says so.
 	sane_unset GIT_TEST_SPLIT_INDEX &&

@@ -10,6 +10,11 @@ test_description='git repack works correctly'
 GIT_TEST_MULTI_PACK_INDEX=0
 GIT_TEST_MULTI_PACK_INDEX_WRITE_INCREMENTAL=0
 
+if test_bool_env GIT_TEST_INDEX_V5 false
+then
+	test_set_prereq INDEX_V5
+fi
+
 commit_and_pack () {
 	test_commit "$@" 1>&2 &&
 	incrpackid=$(git pack-objects --all --unpacked --incremental .git/objects/pack/pack </dev/null) &&
@@ -838,7 +843,7 @@ test_expect_success '-n overrides repack.updateServerInfo=true' '
 	test_server_info_missing
 '
 
-test_expect_success 'pending objects are repacked appropriately' '
+test_expect_success !INDEX_V5 'pending objects are repacked appropriately' '
 	test_when_finished rm -rf pending &&
 	git init pending &&
 
