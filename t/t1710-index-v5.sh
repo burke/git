@@ -81,4 +81,58 @@ test_expect_success 'v5 read path handles forced threaded materialization' '
 	)
 '
 
+test_expect_success 'v5 detects corrupt base checksum' '
+	git init corrupt-base &&
+	(
+		cd corrupt-base &&
+		echo one >one &&
+		git add one &&
+		git commit -m one >/dev/null &&
+		git update-index --convert-to-v5 &&
+		echo x >>.git/index-v5-base &&
+		test_must_fail git -c index.useV5=true status 2>err &&
+		grep "checksum mismatch" err
+	)
+'
+
+test_expect_success 'v5 detects corrupt delta checksum' '
+	git init corrupt-delta &&
+	(
+		cd corrupt-delta &&
+		echo one >one &&
+		git add one &&
+		git commit -m one >/dev/null &&
+		git update-index --convert-to-v5 &&
+		git config index.useV5 true &&
+		echo two >two &&
+		git add two &&
+		echo x >>.git/index-v5-delta &&
+		test_must_fail git status 2>err &&
+		grep "checksum mismatch" err
+	)
+'
+
+test_expect_success 'v5 ignores stale delta generation' '
+	git init stale-delta &&
+	(
+		cd stale-delta &&
+		echo one >one &&
+		git add one &&
+		git commit -m one >/dev/null &&
+		git update-index --convert-to-v5 &&
+		git config index.useV5 true &&
+		echo two >two &&
+		git add two &&
+		cp .git/index-v5-delta stale.delta &&
+		git update-index --compact-v5 &&
+		cp stale.delta .git/index-v5-delta &&
+		git ls-files >actual &&
+		cat >expect <<-\EOF &&
+		one
+		two
+		EOF
+		test_cmp expect actual
+	)
+'
+
 test_done
