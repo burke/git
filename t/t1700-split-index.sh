@@ -7,6 +7,12 @@ export GIT_TEST_DEFAULT_INITIAL_BRANCH_NAME
 
 . ./test-lib.sh
 
+if test_bool_env GIT_TEST_INDEX_V5 false
+then
+	skip_all='split index is incompatible with index v5'
+	test_done
+fi
+
 # We need total control of index splitting here
 sane_unset GIT_TEST_SPLIT_INDEX
 

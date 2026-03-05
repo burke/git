@@ -2388,6 +2388,11 @@ int read_index_from(struct index_state *istate, const char *path,
 		v5_delta_path = xstrfmt("%s/index-v5-delta", gitdir);
 		ret = index_v5_read(istate, v5_base_path, v5_delta_path);
 		if (ret == INDEX_V5_READ_OK) {
+			prepare_repo_settings(istate->repo);
+			if (istate->repo->settings.command_requires_full_index)
+				ensure_full_index(istate);
+			else
+				ensure_correct_sparsity(istate);
 			post_read_index_from(istate);
 			free(v5_base_path);
 			free(v5_delta_path);
