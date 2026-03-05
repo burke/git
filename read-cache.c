@@ -3506,6 +3506,13 @@ int write_locked_index(struct index_state *istate, struct lock_file *lock,
 	if (use_v5) {
 		if (!(flags & COMMIT_LOCK)) {
 			if (istate->v5 && istate->v5->using_v5) {
+				unsigned int i;
+
+				for (i = 0; i < istate->cache_nr; i++) {
+					struct cache_entry *ce = istate->cache[i];
+					ce_smudge_racily_clean_entry(istate, ce);
+				}
+
 				ret = index_v5_remove_files(istate->repo);
 				if (ret)
 					goto out;
