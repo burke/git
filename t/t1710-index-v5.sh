@@ -23,6 +23,7 @@ test_expect_success 'convert to v5 creates base and delta files' '
 		test-tool index-v5 base .git/index-v5-base >base.out &&
 		test-tool index-v5 delta .git/index-v5-delta >delta.out &&
 		grep "^entries 1$" base.out &&
+		grep "^hash_table_slots [1-9][0-9]*$" base.out &&
 		grep "^replacements 0$" delta.out &&
 		grep "^additions 0$" delta.out
 	)

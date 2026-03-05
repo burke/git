@@ -6,6 +6,7 @@
 #include "environment.h"
 #include "gettext.h"
 #include "git-zlib.h"
+#include "hashmap.h"
 #include "index-v5.h"
 #include "lockfile.h"
 #include "mem-pool.h"
@@ -46,6 +47,60 @@ struct v5_delta_plan {
 	uint32_t delete_bitmap_size;
 	uint32_t nr_deletions;
 };
+
+static uint32_t v5_next_power_of_two(uint32_t value)
+{
+	if (!value)
+		return 1;
+	value--;
+	value |= value >> 1;
+	value |= value >> 2;
+	value |= value >> 4;
+	value |= value >> 8;
+	value |= value >> 16;
+	return value + 1;
+}
+
+static uint32_t v5_hash_table_slots(uint32_t entry_count)
+{
+	uint64_t desired;
+	if (!entry_count)
+		return 0;
+	desired = ((uint64_t)entry_count * 4 + 2) / 3;
+	if (desired > UINT32_MAX)
+		desired = UINT32_MAX;
+	return v5_next_power_of_two((uint32_t)desired);
+}
+
+static int v5_hash_table_is_power_of_two(uint32_t value)
+{
+	return value && !(value & (value - 1));
+}
+
+static int v5_build_hash_table(const struct cache_entry *const *cache,
+			       uint32_t entry_count,
+			       uint32_t *table,
+			       uint32_t table_slots,
+			       int case_folded)
+{
+	uint32_t i;
+
+	if (!table_slots)
+		return 0;
+	memset(table, 0xFF, (size_t)table_slots * sizeof(*table));
+
+	for (i = 0; i < entry_count; i++) {
+		const struct cache_entry *ce = cache[i];
+		uint32_t hash = case_folded ? memihash(ce->name, ce_namelen(ce))
+					   : memhash(ce->name, ce_namelen(ce));
+		uint32_t slot = hash & (table_slots - 1);
+		while (table[slot] != UINT32_MAX)
+			slot = (slot + 1) & (table_slots - 1);
+		table[slot] = i;
+	}
+
+	return 0;
+}
 
 static int v5_name_stage_compare(const char *name1, int len1, int stage1,
 				 const char *name2, int len2, int stage2)
@@ -175,6 +230,7 @@ static int v5_check_base_structural(const struct v5_base_header *hdr,
 	size_t content_size = base_size - sizeof(uint32_t);
 	size_t entries_end;
 	size_t name_end = content_size;
+	size_t hash_table_end = 0;
 
 	if (memcmp(hdr->magic, INDEX_V5_BASE_MAGIC, sizeof(hdr->magic)))
 		return error(_("index-v5: bad base signature"));
@@ -198,16 +254,28 @@ static int v5_check_base_structural(const struct v5_base_header *hdr,
 	if (hdr->name_table_offset < entries_end ||
 	    hdr->name_table_offset > content_size)
 		return error(_("index-v5: invalid base name table offset"));
+	if (!!hdr->hash_table_offset != !!hdr->hash_table_slots)
+		return error(_("index-v5: hash table offset/slot mismatch"));
 	if (hdr->hash_table_offset) {
-		if (hdr->hash_table_offset >= content_size)
-			return error(_("index-v5: invalid base hash table offset"));
-		if (hdr->hash_table_offset > hdr->name_table_offset &&
-		    hdr->hash_table_offset < name_end)
+		size_t hash_table_bytes;
+
+		if (!v5_hash_table_is_power_of_two(hdr->hash_table_slots))
+			return error(_("index-v5: hash table slots must be a power of 2"));
+		hash_table_bytes = st_mult((size_t)hdr->hash_table_slots,
+					  sizeof(uint32_t));
+		hash_table_end = st_add((size_t)hdr->hash_table_offset,
+				       hash_table_bytes);
+		if (hdr->hash_table_offset < hdr->name_table_offset ||
+		    hash_table_end > content_size)
+			return error(_("index-v5: invalid base hash table bounds"));
+		if (hdr->hash_table_offset < name_end)
 			name_end = hdr->hash_table_offset;
 	}
 	if (hdr->extensions_offset) {
 		if (hdr->extensions_offset >= content_size)
 			return error(_("index-v5: invalid base extensions offset"));
+		if (hdr->hash_table_offset && hdr->extensions_offset < hash_table_end)
+			return error(_("index-v5: base extensions overlap hash table"));
 		if (hdr->extensions_offset > hdr->name_table_offset &&
 		    hdr->extensions_offset < name_end)
 			name_end = hdr->extensions_offset;
@@ -879,39 +947,73 @@ static int v5_write_base_locked(struct index_state *istate,
 	};
 	uint64_t entry_bytes = (uint64_t)istate->cache_nr *
 		(uint64_t)sizeof(struct v5_disk_entry);
+	uint64_t name_table_bytes = 0;
+	uint32_t table_slots = v5_hash_table_slots(istate->cache_nr);
+	size_t table_bytes = table_slots ?
+		st_mult((size_t)table_slots, sizeof(uint32_t)) : 0;
+	uint32_t *hash_table = NULL;
 	uint32_t crc = crc32(0, NULL, 0);
 	uint32_t name_offset = 0;
 	uint32_t i;
 	int fd = get_lock_file_fd(base_lock);
 
+	for (i = 0; i < istate->cache_nr; i++)
+		name_table_bytes += ce_namelen(istate->cache[i]) + 1;
+	if (name_table_bytes > UINT32_MAX)
+		return error(_("index-v5: name table too large"));
+
 	memcpy(hdr.magic, INDEX_V5_BASE_MAGIC, sizeof(hdr.magic));
 	hdr.name_table_offset = hdr.header_size + entry_bytes;
-	hdr.hash_table_offset = 0;
-	hdr.hash_table_slots = 0;
+	hdr.hash_table_offset = table_slots ?
+		hdr.name_table_offset + name_table_bytes : 0;
+	hdr.hash_table_slots = table_slots;
 	hdr.extensions_offset = 0;
 
 	if (v5_write_and_crc(fd, &hdr, sizeof(hdr), &crc) < 0)
-		return error_errno(_("index-v5: unable to write base header"));
+		goto io_error;
 
 	for (i = 0; i < istate->cache_nr; i++) {
 		struct v5_disk_entry de;
 		struct cache_entry *ce = istate->cache[i];
+		uint32_t name_len = ce_namelen(ce) + 1;
+
+		if ((uint64_t)name_offset + name_len > UINT32_MAX)
+			return error(_("index-v5: name offset overflow"));
 		v5_write_disk_entry(&de, ce, name_offset);
 		if (v5_write_and_crc(fd, &de, sizeof(de), &crc) < 0)
-			return error_errno(_("index-v5: unable to write base entry"));
-		name_offset += ce_namelen(ce) + 1;
+			goto io_error;
+		name_offset += name_len;
 	}
 	for (i = 0; i < istate->cache_nr; i++) {
 		struct cache_entry *ce = istate->cache[i];
 		size_t name_len = ce_namelen(ce) + 1;
 		if (v5_write_and_crc(fd, ce->name, name_len, &crc) < 0)
-			return error_errno(_("index-v5: unable to write base name table"));
+			goto io_error;
+	}
+
+	if (table_slots) {
+		hash_table = xmalloc(table_bytes);
+		if (v5_build_hash_table((const struct cache_entry *const *)istate->cache,
+					istate->cache_nr,
+					hash_table,
+					table_slots,
+					!!(hdr.flags & INDEX_V5_FLAG_CASE_FOLDED_HASH))) {
+			free(hash_table);
+			return error(_("index-v5: unable to build base hash table"));
+		}
+		if (v5_write_and_crc(fd, hash_table, table_bytes, &crc) < 0)
+			goto io_error;
 	}
 
 	if (write_in_full(fd, &crc, sizeof(crc)) != (ssize_t)sizeof(crc))
-		return error_errno(_("index-v5: unable to write base checksum"));
+		goto io_error;
 
+	free(hash_table);
 	return 0;
+
+io_error:
+	free(hash_table);
+	return error_errno(_("index-v5: unable to write base file"));
 }
 
 static int v5_write_empty_delta_locked(struct lock_file *delta_lock,

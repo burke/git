@@ -1767,11 +1767,11 @@ static int read_index_extension(struct index_state *istate,
  * read from an unaligned memory buffer) should read from the 'ondisk' buffer
  * into the corresponding incore 'cache_entry' members.
  */
-static struct cache_entry *create_from_disk(struct mem_pool *ce_mem_pool,
-					    unsigned int version,
+static struct cache_entry *create_from_disk_generic(struct mem_pool *ce_mem_pool,
 					    const char *ondisk,
 					    unsigned long *ent_size,
-					    const struct cache_entry *previous_ce)
+					    const struct cache_entry *previous_ce,
+				    int expand_name_field)
 {
 	struct cache_entry *ce;
 	size_t len;
@@ -1787,7 +1787,6 @@ static struct cache_entry *create_from_disk(struct mem_pool *ce_mem_pool,
 	 * number of bytes to be stripped from the end of the previous name,
 	 * and the bytes to append to the result, to come up with its name.
 	 */
-	int expand_name_field = version == 4;
 
 	/* On-disk flags are just 16 bits */
 	flags = get_be16(flagsp);
@@ -1867,6 +1866,33 @@ static struct cache_entry *create_from_disk(struct mem_pool *ce_mem_pool,
 		*ent_size = ondisk_ce_size(ce);
 	}
 	return ce;
+}
+
+static struct cache_entry *create_from_disk_v2v3(struct mem_pool *ce_mem_pool,
+					   const char *ondisk,
+					   unsigned long *ent_size)
+{
+	return create_from_disk_generic(ce_mem_pool, ondisk, ent_size, NULL, 0);
+}
+
+static struct cache_entry *create_from_disk_v4(struct mem_pool *ce_mem_pool,
+					 const char *ondisk,
+					 unsigned long *ent_size,
+					 const struct cache_entry *previous_ce)
+{
+	return create_from_disk_generic(ce_mem_pool, ondisk, ent_size,
+						previous_ce, 1);
+}
+
+static struct cache_entry *create_from_disk(struct mem_pool *ce_mem_pool,
+				    unsigned int version,
+				    const char *ondisk,
+				    unsigned long *ent_size,
+				    const struct cache_entry *previous_ce)
+{
+	if (version == 4)
+		return create_from_disk_v4(ce_mem_pool, ondisk, ent_size, previous_ce);
+	return create_from_disk_v2v3(ce_mem_pool, ondisk, ent_size);
 }
 
 static void check_ce_order(struct index_state *istate)

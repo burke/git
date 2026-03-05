@@ -29,6 +29,7 @@ static int cmd_dump_base(const char *path)
 
 	printf("entries %u\n", hdr->entry_count);
 	printf("generation %llu\n", (unsigned long long)hdr->generation);
+	printf("hash_table_slots %u\n", hdr->hash_table_slots);
 	munmap(map, size);
 	return 0;
 }

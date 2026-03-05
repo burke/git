@@ -14,6 +14,7 @@
 #include "gettext.h"
 #include "name-hash.h"
 #include "object.h"
+#include "index-v5.h"
 #include "read-cache-ll.h"
 #include "thread-utils.h"
 #include "trace.h"
@@ -691,6 +692,53 @@ static int same_name(const struct cache_entry *ce, const char *name, int namelen
 	return slow_same_name(name, namelen, ce->name, len);
 }
 
+static int can_use_v5_hash_table(const struct index_state *istate, int icase)
+{
+	const struct index_v5_state *v5 = istate->v5;
+
+	if (!v5 || !v5->using_v5 || !v5->base_hash_table_valid)
+		return 0;
+	if (v5->num_replacements || v5->num_additions || v5->delete_bitmap_size)
+		return 0;
+	if (!!icase != !!v5->case_folded_hash)
+		return 0;
+	if (istate->cache_nr != v5->base_entry_count)
+		return 0;
+	return 1;
+}
+
+static struct cache_entry *index_file_exists_v5_hash(struct index_state *istate,
+					     const char *name,
+					     int namelen,
+					     int icase)
+{
+	const struct index_v5_state *v5 = istate->v5;
+	uint32_t hash;
+	uint32_t slot;
+	uint32_t start_slot;
+
+	if (!can_use_v5_hash_table(istate, icase))
+		return NULL;
+
+	hash = icase ? memihash(name, namelen) : memhash(name, namelen);
+	slot = hash & (v5->base_hash_table_slots - 1);
+	start_slot = slot;
+
+	while (v5->base_hash_table[slot] != UINT32_MAX) {
+		uint32_t idx = v5->base_hash_table[slot];
+		if (idx < istate->cache_nr) {
+			struct cache_entry *ce = istate->cache[idx];
+			if (same_name(ce, name, namelen, icase))
+				return ce;
+		}
+		slot = (slot + 1) & (v5->base_hash_table_slots - 1);
+		if (slot == start_slot)
+			break;
+	}
+
+	return NULL;
+}
+
 int index_dir_find(struct index_state *istate, const char *name, int namelen,
 		   struct strbuf *canonical_path)
 {
@@ -736,6 +784,12 @@ struct cache_entry *index_file_exists(struct index_state *istate, const char *na
 {
 	struct cache_entry *ce;
 	unsigned int hash = memihash(name, namelen);
+
+	ce = index_file_exists_v5_hash(istate, name, namelen, icase);
+	if (ce)
+		return ce;
+	if (can_use_v5_hash_table(istate, icase))
+		return NULL;
 
 	lazy_init_name_hash(istate);
 	expand_to_path(istate, name, namelen, icase);

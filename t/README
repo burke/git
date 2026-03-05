@@ -370,7 +370,10 @@ test suite. Accept any boolean values that are accepted by git-config.
 
 GIT_TEST_INDEX_V5=<boolean> forces index-v5 mode for operations on the
 canonical index path (`$GIT_DIR/index`). Alternate index paths still use
-the traditional index format.
+the traditional index format. This can be used to run broad compatibility
+checks, for example:
+
+    $ GIT_TEST_INDEX_V5=1 make -C t test
 
 GIT_TEST_PROTOCOL_VERSION=<n>, when set, makes 'protocol.version'
 default to n.
