@@ -160,7 +160,7 @@ no prefix decompression, and no serial data dependency between entries.
 │   name_table_offset: uint64               │
 │   hash_table_offset: uint64               │
 │   hash_table_slots: uint32                │
-│   hash_algo: uint32 (1=SHA-1, 2=SHA-256)  │
+│   hash_algo: uint32 (hash_algo->format_id)│
 │   generation: uint64                      │
 │   extensions_offset: uint64               │
 │   flags: uint32 (bit 0=case-folded hash)  │
@@ -193,6 +193,11 @@ no prefix decompression, and no serial data dependency between entries.
 │   (GIT_MAX_RAWSZ, per hash.h:207).       │
 │   SHA-1 uses the first 20 bytes; the     │
 │   remaining 12 are zeroed.               │
+│                                           │
+│   hash_algo stores the hash format id     │
+│   (`struct git_hash_algo.format_id`),     │
+│   e.g. GIT_SHA1_FORMAT_ID ("sha1") or    │
+│   GIT_SHA256_FORMAT_ID ("s256").         │
 │                                           │
 │   ce_flags stores only persistent flags:  │
 │     CE_STAGEMASK, CE_VALID,              │
@@ -265,6 +270,7 @@ no prefix decompression, and no serial data dependency between entries.
 │   num_replacements: uint32                │
 │   num_additions: uint32                   │
 │   delete_bitmap_size: uint32              │
+│     (0, or ceil(base.entry_count / 8))    │
 │   format_version: uint16 (currently 1)    │
 │   _reserved: uint16 (must be 0)           │
 ├───────────────────────────────────────────┤
@@ -299,22 +305,43 @@ no prefix decompression, and no serial data dependency between entries.
 │   Names for replacement and addition     │
 │   entries. Same format as base name      │
 │   table.                                 │
+│                                           │
+│   Optimization: replacement entries that │
+│   did not change their name (e.g., stat- │
+│   refresh only) may set name_offset =    │
+│   0xFFFFFFFF as a sentinel meaning       │
+│   "inherit name from corresponding base  │
+│   entry". The reader resolves the name   │
+│   from base_name_table +                 │
+│   base_entries[replacement_indices[r]]   │
+│   .name_offset. This avoids duplicating  │
+│   names for the common stat-refresh      │
+│   case (e.g., 10K refreshed entries ×    │
+│   80-byte avg name = ~800KB saved).      │
 ├───────────────────────────────────────────┤
 │ Deletion Bitmap                           │
 │   Flat bitmap over base entry indices.   │
 │   Bit i set ⟹ base entry[i] is deleted. │
-│   Size: ceil(base.entry_count / 8).      │
-│   (EWAH would save space but a flat      │
-│   bitmap is ~375KB for 3M entries and    │
-│   allows O(1) probing without            │
-│   decompression.)                        │
+│   Encoding:                               │
+│     delete_bitmap_size == 0              │
+│       ⟹ no deletions (section omitted)   │
+│     delete_bitmap_size ==                │
+│       ceil(base.entry_count / 8)         │
+│       ⟹ bitmap present                   │
+│   (Flat bitmap is ~375KB for 3M entries  │
+│   when present and allows O(1) probing   │
+│   without decompression.)                │
 ├───────────────────────────────────────────┤
 │ Extension Updates                         │
-│   Delta-specific extension data. Each    │
-│   extension present replaces the         │
-│   corresponding base extension.          │
-│   If section is empty, all extensions    │
-│   are inherited from the base.           │
+│   Delta-specific extension records. For  │
+│   each extension four-CC:                │
+│     - length > 0: replace base extension │
+│       with payload bytes                 │
+│     - length == 0: explicit tombstone    │
+│       (remove extension from merged view)│
+│   Extensions absent from delta are       │
+│   inherited from base; empty section     │
+│   means all inherited.                   │
 │   See DECISIONS.md §9 for per-extension  │
 │   semantics.                             │
 ├───────────────────────────────────────────┤
@@ -326,6 +353,8 @@ no prefix decompression, and no serial data dependency between entries.
 An **absent or empty delta file** means the base is the complete index.
 A **stale delta** (base_generation mismatch) is treated as absent; the
 base is used directly.
+A **corrupt delta** (CRC32C mismatch or structural parse failure) is a
+hard error (it is not silently ignored).
 
 ### On-Disk Sizes
 
@@ -424,16 +453,18 @@ entries that short-circuit on CE_FSMONITOR_VALID.
    delta = mmap(NULL, delta_size, PROT_READ, MAP_PRIVATE, fd_delta, 0)
    close(fd_delta)
 
-4. Validate base header (magic, hash_algo).
-   If delta exists, validate delta header (magic, base_generation match).
-   On mismatch, treat delta as absent.
+4. Validate base header (magic, hash_algo, CRC32C, bounds).
+   If delta exists, validate delta header/body (magic, base_generation,
+   CRC32C, section bounds).
+   - If base_generation mismatches, treat delta as absent (stale snapshot).
+   - If CRC32C or structural validation fails, raise a hard error.
 
 5. Allocate istate->cache[] pointer array:
      size = base.entry_count + delta.num_additions
 
 6. Build merged pointer array:
      Walk i = 0..base.entry_count-1:
-       - if delete_bitmap[i]: skip
+       - if delete_bitmap exists and delete_bitmap[i]: skip
        - if replacement exists for i: emit pointer to delta replacement entry
        - else: emit pointer to base entry[i]
      Merge in addition entries at their sorted positions
@@ -502,6 +533,8 @@ Commands that modify the index (add, checkout, commit, rm, mv, etc.):
        changed): emit as a replacement in the new delta
      - If it's heap-allocated: emit as an addition in the new delta
    For each base entry not in istate->cache[]: set bit in deletion bitmap.
+   If no deletion bits are set, write `delete_bitmap_size = 0` and omit
+   the deletion bitmap section.
 
 5. Write the new delta to ".git/index-v5-delta.lock".
 
@@ -596,8 +629,10 @@ opens the base and delta and finds a generation mismatch (the base was
 compacted between the two opens), the delta is treated as absent and the
 base is used directly. The base is always a complete, self-consistent
 snapshot (compaction merges the delta into it), so this produces a valid
-(if slightly stale) view. Writers validate base freshness after acquiring
-the delta lock; see [DECISIONS.md §8](DECISIONS.md#decision-8-read-snapshot-protocol--no-retry-treat-as-absent).
+(if slightly stale) view. This treat-as-absent rule applies only to
+generation mismatch; CRC32C or structural parse failures are corruption
+errors and are not silently ignored. Writers validate base freshness after
+acquiring the delta lock; see [DECISIONS.md §8](DECISIONS.md#decision-8-read-snapshot-protocol--no-retry-treat-as-absent).
 
 Compaction acquires the delta lock (preventing concurrent mutations),
 replaces both files atomically, and releases the lock. This is the only
@@ -647,18 +682,27 @@ be rebuilt lazily as it is today (`cache_tree_update()` in
 The v5 files (`.git/index-v5-base`, `.git/index-v5-delta`) exist alongside
 the traditional `.git/index` file. A v5-aware git can:
 
-- **Prefer v5**: if the v5 base exists and is valid, load from v5.
-  Otherwise, fall back to `.git/index`.
+- **Prefer v5 for the canonical index only**: when reading
+  `repo->index_file` (normally `.git/index`), if the v5 base exists and
+  validates, load from v5 (using the delta when valid/current, ignoring it
+  only on generation mismatch). CRC32C/structural corruption in v5 files is
+  a hard error. If v5 files are absent (or use an unsupported format
+  version), fall back to `.git/index`.
 
-- **Write both**: after a mutation, write the v5 delta AND the traditional
-  v4 `.git/index`. This allows older git versions and tools that read the
-  index directly to continue working.
+- **Keep alternate index paths on v4**: reads/writes using non-canonical
+  index paths (e.g., temporary lockfile snapshots, `GIT_INDEX_FILE` pointing
+  to a different path, `alternate_index_output`) use the traditional v4
+  serialization path. This preserves multi-index workflows.
+
+- **Write both**: after a mutation to the canonical index, write the v5
+  delta AND the traditional v4 `.git/index`. This allows older git versions
+  and tools that read the index directly to continue working.
 
 - **Write v5 only** (opt-in): when compatibility with older git is not
   needed, skip writing `.git/index` entirely.
 
-Controlled by a config option (e.g., `index.version = 5` or
-`index.useV5 = true`).
+Controlled by `index.useV5 = true`. `istate->version` remains a v2/v3/v4
+format selector and is never set to 5.
 
 ### Migration
 

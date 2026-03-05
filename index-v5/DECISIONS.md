@@ -193,7 +193,8 @@ for i = 0..base_entry_count-1:
         a++
 
     // Skip deleted base entries
-    if delete_bitmap[i / 8] & (1 << (i % 8)):
+    if delete_bitmap_size > 0 &&
+       (delete_bitmap[i / 8] & (1 << (i % 8))):
         continue
 
     // Substitute replacement or emit base entry
@@ -233,6 +234,9 @@ single pass over base entries checking the deletion bitmap and
 replacement indices. No name comparisons, no name table access for
 non-replaced base entries beyond what materialization already requires.
 
+The delta encodes "no deletions" with `delete_bitmap_size = 0`
+(section omitted). Readers treat this as an all-zero bitmap.
+
 ### Alternatives Considered
 
 - **Binary search** O(N log R) — strictly worse when both sequences are sorted.
@@ -245,10 +249,10 @@ non-replaced base entries beyond what materialization already requires.
 
 ### Decision
 
-The write path smudges racily clean entries by zeroing `sd_size`,
-forcing a content check on next read. This happens **after** the delta
-lock is acquired and the base freshness check passes, but **before**
-computing the delta diff.
+The write path runs the same racy-clean smudge logic as v4
+(`ce_smudge_racily_clean_entry()`), preserving existing semantics.
+This happens **after** the delta lock is acquired and the base
+freshness check passes, but **before** computing the delta diff.
 
 ### Read Path
 
@@ -273,21 +277,17 @@ static void v5_smudge_racily_clean_entries(struct index_state *istate)
     for (uint32_t i = 0; i < istate->cache_nr; i++) {
         struct cache_entry *ce = istate->cache[i];
 
-        if (ce->ce_flags & (CE_VALID | CE_SKIP_WORKTREE))
-            continue;
-
-        if (!is_racy_stat(istate, &ce->ce_stat_data))
-            continue;
-
-        ce->ce_stat_data.sd_size = 0;
+        if (!ce_uptodate(ce) && is_racy_timestamp(istate, ce))
+            ce_smudge_racily_clean_entry(istate, ce);
     }
 }
 ```
 
-Smudged entries now differ from their base entry (`sd_size` changed),
-so `v5_entry_changed()` returns true and they become replacements.
-No special-case code needed downstream. The dual-write path also sees
-the smudged entries, keeping v4 and v5 files consistent.
+Entries that are truly racily clean (as determined by
+`ce_smudge_racily_clean_entry()`) get `sd_size` smudged to 0, so
+`v5_entry_changed()` sees a difference and emits replacements.
+No special-case code is needed downstream. The dual-write path also
+sees the same smudged entries, keeping v4 and v5 files consistent.
 
 ### Ordering: After Lock + Freshness Check
 
@@ -318,9 +318,9 @@ serialization loop) means:
 
 ### Compaction
 
-When writing a new base during compaction, the same racy-clean check
-applies. The reference timestamp is the time of the compaction write.
-Entries whose mtime >= compaction time must be smudged in the new base.
+When writing a new base during compaction, run the same v4
+racy-clean smudge pass with the compaction-write timestamp as the
+reference time.
 
 ---
 
@@ -410,12 +410,17 @@ covering all preceding bytes.
 ### Read Path
 
 After mmap, compute CRC32C of the mapped data (excluding the trailing
-4 bytes) and compare against the stored checksum. On mismatch:
-- Base file: fatal error (the base is required).
-- Delta file: treat as absent (fall back to base-only).
+4 bytes) and compare against the stored checksum.
+- Base file CRC mismatch: fatal error (the base is required).
+- Delta file CRC mismatch: fatal error (corruption must not be silently
+  ignored, since that can drop un-compacted updates).
+
+Only `base_generation` mismatch (Decision 8) is treated as "stale delta,
+ignore and use base-only".
 
 When `index.skipHash = true`, skip CRC32C verification on read (but the
-checksum is always written). This matches v4 semantics.
+checksum is always written). This matches v4 *read* semantics (skip
+verification); unlike v4, v5 still writes the checksum field.
 
 ### Write Path
 
@@ -530,7 +535,13 @@ if (stat(base_path, &base_st) == 0 &&
 }
 ```
 
-The caller handles `INDEX_V5_STALE_BASE` by re-reading and retrying.
+The caller handles `INDEX_V5_STALE_BASE` by re-reading and retrying,
+up to a maximum of `INDEX_V5_MAX_RETRIES` (3) attempts. If the retry
+limit is exhausted, the write fails with a fatal error. This prevents
+an infinite retry loop if compaction keeps racing with the writer
+(theoretically possible if an external process is compacting in a
+tight loop, but extremely unlikely in practice).
+
 This race is extremely rare — compaction only happens when the delta is
 large, and the window is the time between `read_index` and
 `write_locked_index`.
@@ -541,26 +552,30 @@ large, and the window is the time between `read_index` and
 
 ### Decision
 
-When a delta is written, extensions are **fully replaced** (not
-incrementally updated) in the delta's extension section. Each
-extension present in the delta replaces the corresponding base
-extension. Extensions absent from the delta are inherited from the
-base.
+When a delta is written, extension updates are **tri-state** per
+extension four-CC:
+- entry present with `length > 0`: replace the base extension with payload
+- entry present with `length == 0`: explicit tombstone (remove extension)
+- entry absent: inherit extension from base
+
+This avoids ambiguity between "inherit" and "clear" for extensions like
+REUC/sdir.
 
 | Extension | Delta semantics | Rationale |
 |-----------|----------------|-----------|
 | TREE (cache-tree) | **Serialize as-is**: delta carries the in-memory `istate->cache_tree`, which has already been partially invalidated by `cache_tree_invalidate_path()` during `add_index_entry()` / `remove_index_entry_at()`. Subtrees unaffected by the mutation remain valid; only the affected path to root is invalidated. | The in-memory cache-tree already tracks partial invalidation — `cache_tree_invalidate_path()` walks from the affected entry to the root, setting `entry_count = -1` on each traversed subtree. Serializing this via `cache_tree_write()` (same as v4) preserves valid subtrees. Full invalidation (empty TREE) would force `cache_tree_update()` to re-hash the entire tree on next `git commit` (~500ms for 3M entries), even when only one file changed. The partial tree is free — it's already in memory. |
 | FSMN (fsmonitor) | **Replace**: delta carries a complete fsmonitor extension (new bitmap + token). | The fsmonitor bitmap tracks "dirty since last query" — any index mutation changes which entries are dirty. A full replacement is the only correct option. |
-| REUC (resolve-undo) | **Replace**: delta carries the full resolve-undo data. If no conflicts remain, the extension is absent from the delta. | Small and rare. |
+| REUC (resolve-undo) | **Replace or remove**: delta carries full resolve-undo data, or emits a zero-length REUC tombstone to clear inherited REUC from base when conflicts are gone. | Small and rare. |
 | UNTR (untracked cache) | **Replace**: delta carries the full untracked cache. | Invalidated by directory changes. Full replacement is safe. |
-| sdir (sparse-index) | **Inherit from base** unless `ensure_full_index()` was called, in which case absent from delta. | The sdir extension is a flag, not data. |
+| sdir (sparse-index) | **Inherit or remove**: inherit by omission; emit zero-length sdir tombstone when `ensure_full_index()` expands to full index and sparse marker must be cleared. | The sdir extension is a flag, not data. |
 
 ### Detection
 
 Delta extensions use the same four-CC + uint32 length format as
-v2/v3/v4 extensions. If the delta extensions section is empty (zero
-bytes between the deletion bitmap end and the CRC32C), all extensions
-are inherited from the base.
+v2/v3/v4 extensions. `length == 0` is reserved in v5 as an explicit
+"remove this extension" tombstone. If the delta extensions section is
+empty (zero bytes between the deletion bitmap end and the CRC32C), all
+extensions are inherited from the base.
 
 ### Write Path Rules
 
@@ -574,10 +589,13 @@ Extensions section in the delta:
     unchanged, inherit from base (omit from delta).
   - FSMN: always write if fsmonitor was active during this
     command (the bitmap and token have been updated in memory).
-  - REUC: write if istate->resolve_undo is non-NULL and differs
-    from the base's resolve-undo.
+  - REUC: write full REUC payload if `istate->resolve_undo` is non-NULL
+    and differs from base. If base had REUC but current state has none,
+    emit zero-length REUC tombstone.
   - UNTR: write if istate->untracked is non-NULL and
     istate->cache_changed & UNTRACKED_CHANGED.
+  - sdir: omit to inherit; emit zero-length sdir tombstone when
+    sparse marker must be cleared (e.g., `ensure_full_index()`).
 ```
 
 ---
@@ -609,18 +627,27 @@ This matches the existing caller pattern. The v5 delta lock is
 acquired *inside* `write_locked_index()`, after the caller already
 holds `index.lock`. No caller changes are needed.
 
-**Lock acquisition order** (always):
+**Lock acquisition order** (always, in this order):
 1. `.git/index.lock` (held by caller via `hold_locked_index()`)
-2. `.git/index-v5-delta.lock` (acquired inside `write_locked_index()`)
+2. `.git/index-v5-delta.lock` (acquired inside `index_v5_write()`)
+3. `.git/index-v5-base.lock` (acquired inside `index_v5_compact()`,
+   only during compaction)
 
 This order is deadlock-free because it is the **only** order used
-by any code path. Compaction also follows this order (it runs under
-`write_locked_index()` with the caller's `index.lock` held).
+by any code path. Lock 3 is only ever acquired while locks 1 and 2
+are already held, and only during compaction (which runs inside
+`index_v5_write()`, step 5). No code path acquires these locks in
+any other order.
 
 **`index_v5_write()` is the single owner of v5 lock management
 and dual-write logic.** `write_locked_index()` dispatches to it;
 no dual-write logic exists in the caller or in `write_locked_index()`
 itself.
+
+`v5_write_targets_main_index()` is true only when writing the canonical
+repository index (`repo->index_file`, typically `.git/index`) and not an
+alternate output path. Temporary/alternate index files continue to use the
+v4 serializer to preserve existing multi-index workflows.
 
 ### Dispatch in `write_locked_index()`
 
@@ -630,16 +657,17 @@ int write_locked_index(struct index_state *istate,
 {
     /* ... existing SKIP_IF_UNCHANGED, fsmonitor bitmap ... */
 
-    if (istate->v5 && istate->v5->using_v5) {
+    if (istate->v5 && istate->v5->using_v5 &&
+        v5_write_targets_main_index(istate, lock, flags)) {
         int ret = index_v5_write(istate, lock, flags);
         if (ret == INDEX_V5_STALE_BASE)
-            BUG("v5 stale base must be handled by caller");
-        if (ret >= 0)
-            return ret;
-        /* Hard failure (I/O error): fall through to v4 */
+            return ret; /* caller retries */
+        if (ret < 0)
+            return ret; /* hard failure; do NOT silently fork index truth */
+        return ret;
     }
 
-    /* existing v2/v3/v4 write path */
+    /* existing v2/v3/v4 write path (alternate index files, etc.) */
     ...
 }
 ```
@@ -717,12 +745,16 @@ int index_v5_write(struct index_state *istate,
 | Return value | Meaning | Caller action |
 |-------------|---------|---------------|
 | `0` | Success | Done |
-| `INDEX_V5_STALE_BASE` | Base replaced by compaction between read and write | Release locks, re-read index, re-apply mutations, retry |
-| `-1` | Hard I/O failure | Fall through to v4 write path |
+| `INDEX_V5_STALE_BASE` | Base replaced by compaction between read and write | Release locks, re-read index, re-apply mutations, retry (max `INDEX_V5_MAX_RETRIES` = 3) |
+| `-1` | Hard v5 write failure (I/O/corruption/serialization) | Abort write; surface error (do not silently fall back to v4) |
 
 `INDEX_V5_STALE_BASE` must NOT be handled by silent fallback to v4.
 The in-memory state was built against a stale base; writing it as v4
-would be equally wrong.
+would be equally wrong. Likewise, hard v5 write failures must not
+silently fall back to v4, or v5/v4 state can diverge and future reads
+will observe stale v5 data. The retry limit (`INDEX_V5_MAX_RETRIES = 3`)
+prevents infinite loops if compaction keeps racing with the writer.
+On exhaustion, the caller must `die()` with a diagnostic message.
 
 ### Rollback
 
@@ -807,7 +839,53 @@ struct v5_delta_header {
 };
 ```
 
-**Read path**: Reject files with `format_version > 1` or non-zero
-`_reserved`. This allows future versions to increment the field and
-add features while remaining detectable by older readers, which fall
-back to v4 gracefully.
+**Read path**: `format_version > 1` is treated as unsupported (eligible
+for v4 fallback at dispatch), while non-zero `_reserved` in
+`format_version == 1` is a structural error. This allows future versions
+to increment the field while still treating malformed v1 files as
+corruption.
+
+---
+
+## Decision 13: Delta Name Inheritance for Replacement Entries
+
+### Decision
+
+Replacement entries in the delta that did not change their name (the
+common stat-refresh case) may set `name_offset = 0xFFFFFFFF` as a
+sentinel meaning "inherit name from the corresponding base entry".
+The reader resolves the name via
+`base_name_table + base_entries[replacement_indices[r]].name_offset`.
+
+### Rationale
+
+The most common delta write is a stat-refresh after `git status`:
+fsmonitor marks most entries as clean, and `refresh_index()` lstats
+and updates stat fields for a few hundred to a few thousand entries.
+These replacements change `sd_mtime`, `sd_ctime`, etc. but never
+change the file name.
+
+Without this optimization, every replacement entry duplicates its
+name into the delta name table. For 10K stat-refresh replacements
+with 80-byte average names, that's ~800KB of redundant name data in
+every delta write. With the sentinel, the delta name table contains
+only names for entries that actually changed their path (renames, or
+additions), which is typically zero for stat-refresh writes.
+
+### Reader Impact
+
+The merge loop (Decision 4) already knows the base entry index for
+each replacement (`replacement_indices[r]`). When materializing a
+replacement with `name_offset == 0xFFFFFFFF`, the reader fetches
+the name from `base_name_table + base_entries[replacement_indices[r]].name_offset`
+instead of from the delta name table. This adds one branch per
+replacement entry (well-predicted: the sentinel case is either
+always or never taken within a given delta).
+
+### Writer Impact
+
+`v5_write_disk_entry()` checks whether the replacement name matches
+the base entry name. If so, it writes `0xFFFFFFFF` as `name_offset`
+and skips appending to the delta name table. The name comparison is
+already done by `v5_entry_changed()` (as a defensive check), so no
+additional work is needed.

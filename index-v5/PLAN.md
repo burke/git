@@ -349,7 +349,7 @@ struct index_v5_state {
     /* Parsed base header */
     uint64_t base_generation;
     uint32_t base_entry_count;
-    uint32_t hash_algo;
+    uint32_t hash_algo;       /* hash format_id from on-disk header */
 
     /* Pointers into base mmap */
     struct v5_disk_entry *base_entries;   /* entry array start */
@@ -411,7 +411,8 @@ Add corresponding fields to `struct repo_settings` in `repo-settings.h`.
 ### 2.6 Add `GIT_TEST_INDEX_V5` Environment Variable — **[PREP]**
 
 Following the pattern of `GIT_TEST_SPLIT_INDEX`, add
-`GIT_TEST_INDEX_V5` to force v5 for all index operations in tests.
+`GIT_TEST_INDEX_V5` to force v5 for canonical-index operations in tests
+(alternate/non-canonical index paths still use v4 by design).
 
 **Files**: `read-cache.c` (check in read/write dispatch), `t/README`
 (document the variable).
@@ -533,7 +534,9 @@ struct v5_base_header {
     uint64_t name_table_offset;/* 16 */
     uint64_t hash_table_offset;/* 24 */
     uint32_t hash_table_slots; /* 32 */
-    uint32_t hash_algo;        /* 36: 1=SHA-1, 2=SHA-256 */
+    uint32_t hash_algo;        /* 36: hash_algo->format_id
+                                * (GIT_SHA1_FORMAT_ID or
+                                *  GIT_SHA256_FORMAT_ID) */
     uint64_t generation;       /* 40 */
     uint64_t extensions_offset;/* 48 */
     uint32_t flags;            /* 56: bit 0 = case-folded hash */
@@ -549,7 +552,7 @@ struct v5_delta_header {
     uint64_t base_generation;  /*  8 */
     uint32_t num_replacements; /* 16 */
     uint32_t num_additions;    /* 20 */
-    uint32_t delete_bitmap_size; /* 24 */
+    uint32_t delete_bitmap_size; /* 24: 0, or ceil(base_entry_count/8) */
     uint16_t format_version;   /* 28: currently 1 */
     uint16_t _reserved;        /* 30: must be 0 */
 };                             /* 32 bytes total */
@@ -570,6 +573,12 @@ file is architecture-specific. This is acceptable because:
 New file: `index-v5.c`
 
 ```
+enum index_v5_read_result {
+    INDEX_V5_READ_OK = 0,
+    INDEX_V5_READ_UNAVAILABLE = 1,   /* missing/unsupported v5 */
+    INDEX_V5_READ_ERROR = -1         /* corruption or hard I/O failure */
+};
+
 int index_v5_read(struct index_state *istate,
                   const char *base_path,
                   const char *delta_path);
@@ -583,14 +592,17 @@ index_v5_read():
 
   2. Open and mmap base file:
      fd = open(base_path, O_RDONLY)
-     if (fd < 0 && errno == ENOENT) return -1  /* no v5 */
+     if (fd < 0 && errno == ENOENT)
+         return INDEX_V5_READ_UNAVAILABLE; /* no v5 */
      base_mmap = mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE, fd, 0)
      close(fd)
 
   3. Validate base header:
      - magic == "DIRCv5B\0"
-     - format_version == 1 (reject higher; fall back to v4)
-     - _reserved == 0 (reject non-zero; forward compatibility)
+     - format_version == 1
+       (format_version > 1 => INDEX_V5_READ_UNAVAILABLE;
+        allows fallback to v4 for future unsupported versions)
+     - _reserved == 0 (non-zero is structural error)
      - hash_algo matches the_hash_algo
      - header_size == 64
      - entry_count * 88 fits within file
@@ -618,12 +630,15 @@ index_v5_read():
        close(fd)
        Validate delta header:
          - magic == "DIRCv5D\0"
-         - format_version == 1
+         - format_version == 1 (higher is hard error; unsupported
+           delta cannot be ignored without risking dropped updates)
          - _reserved == 0
          - base_generation == v5->base_generation
          - CRC32C of all bytes except trailing 4 matches stored checksum
            (skip if index.skipHash is true)
-         On any mismatch: treat delta as absent (stale).
+         If base_generation mismatches: treat delta as absent (stale).
+         If CRC32C or structural validation fails: hard error (corrupt
+         delta is not silently ignored).
          See DECISIONS.md §8 for race analysis.
 
   6. Parse delta sections (if delta present):
@@ -637,10 +652,15 @@ index_v5_read():
        - `st_mult(num_replacements, 4)` does not overflow; end ≤ file size
        - `st_mult(num_replacements, 88)` does not overflow; end ≤ file size
        - `st_mult(num_additions, 88)` does not overflow; end ≤ file size
-       - `delete_bitmap_size == ceil(base_entry_count / 8)` (reject mismatch)
-       - delete_bitmap end ≤ file size (minus trailing 4-byte CRC32C)
+       - `delete_bitmap_size` is either 0 (no deletions) or
+         `ceil(base_entry_count / 8)` (bitmap present)
+       - if `delete_bitmap_size > 0`, delete_bitmap end ≤ file size
+         (minus trailing 4-byte CRC32C)
        - For each replacement/addition entry: `name_offset + name_len`
-         falls within the delta name table region
+         falls within the delta name table region, OR `name_offset`
+         is `INDEX_V5_NAME_INHERIT` (0xFFFFFFFF) for replacement
+         entries (indicating name inheritance from base; see
+         DECISIONS.md §13). Addition entries must NOT use the sentinel.
        - Delta name table entries are NUL-terminated within bounds
 
      Section layout:
@@ -692,7 +712,9 @@ index_v5_read():
              a++
 
          // Skip deleted base entries
-         if delete_bitmap[i / 8] & (1 << (i % 8)): continue
+         if (delete_bitmap_size > 0 &&
+             (delete_bitmap[i / 8] & (1 << (i % 8))))
+             continue
 
          // Substitute replacement or emit base entry
          if r < num_replacements && replacement_indices[r] == i:
@@ -723,9 +745,11 @@ index_v5_read():
       b. If delta has an extensions section (bytes between deletion bitmap
          end and trailing CRC32C are non-empty):
          - Parse delta extensions (same four-CC + uint32 length format).
-         - Each extension present in the delta REPLACES the base's copy.
-         - TREE with size=0 means "invalidated" (no cache-tree).
-         - Extensions in base but absent from delta are inherited.
+         - Tri-state semantics per extension:
+           * length > 0: replace base extension with payload
+           * length == 0: explicit tombstone (remove extension)
+           * extension absent from delta: inherit from base
+         - TREE with size=0 is the TREE tombstone (no cache-tree).
       c. Apply to istate: cache_tree, resolve_undo, untracked,
          fsmonitor_last_update, fsmonitor_dirty, sparse_index.
 
@@ -844,12 +868,23 @@ struct v5_load_block {
               de = me->disk_entry
               name_len = de->name_len
 
-              /* Bounds check: name_offset + name_len must fall within
-               * the name table region. Prevents SIGBUS on corrupt files.
-               * name_table_end is passed to each block as a read-only input. */
-              if (de->name_offset + name_len >= name_table_size)
-                  return error("index-v5: name_offset out of bounds");
-              name = me->name_table + de->name_offset
+              /* Resolve name: replacement entries with name_offset ==
+               * INDEX_V5_NAME_INHERIT (0xFFFFFFFF) inherit their name
+               * from the base entry (see DECISIONS.md §13). */
+              if (de->name_offset == INDEX_V5_NAME_INHERIT) {
+                  uint32_t base_idx = me->ce_index - 1;
+                  const struct v5_disk_entry *base_de = &base_entries[base_idx];
+                  name_len = base_de->name_len;
+                  name = base_name_table + base_de->name_offset;
+              } else {
+                  /* Bounds check: name_offset + name_len must fall within
+                   * the name table region. Prevents SIGBUS on corrupt files.
+                   * name_table_end is passed to each block as a read-only
+                   * input. */
+                  if (de->name_offset + name_len >= name_table_size)
+                      return error("index-v5: name_offset out of bounds");
+                  name = me->name_table + de->name_offset;
+              }
 
               ce = mem_pool__ce_alloc(&block[b].pool, name_len)
 
@@ -911,7 +946,8 @@ struct v5_load_block {
 
 ### 3.5 Integrate V5 Read into `do_read_index()` / `read_index_from()`
 
-Modify `read_index_from()` (`read-cache.c:2317`) to attempt v5 first:
+Modify `read_index_from()` (`read-cache.c:2317`) to attempt v5 first
+**only for the canonical repository index path**:
 
 ```c
 int read_index_from(struct index_state *istate, const char *path,
@@ -919,17 +955,20 @@ int read_index_from(struct index_state *istate, const char *path,
 {
     /* ... existing initialized check ... */
 
-    if (should_use_index_v5(istate->repo)) {
+    if (should_use_index_v5(istate->repo, path)) {
         char *base_path = xstrfmt("%s/index-v5-base", gitdir);
         char *delta_path = xstrfmt("%s/index-v5-delta", gitdir);
         int ret = index_v5_read(istate, base_path, delta_path);
         free(base_path);
         free(delta_path);
-        if (ret >= 0) {
+
+        if (ret == INDEX_V5_READ_OK) {
             post_read_index_from(istate);
             return ret;
         }
-        /* v5 not available, fall through to v2/v3/v4 */
+        if (ret != INDEX_V5_READ_UNAVAILABLE)
+            die(_("index-v5: failed to read canonical v5 index"));
+        /* unavailable/unsupported: fall through to v2/v3/v4 */
     }
 
     /* existing v2/v3/v4 read path */
@@ -937,10 +976,15 @@ int read_index_from(struct index_state *istate, const char *path,
 }
 ```
 
-`should_use_index_v5()` checks:
-1. `GIT_TEST_INDEX_V5` environment variable
-2. `repo->settings.index_use_v5` config
+`should_use_index_v5(repo, path)` checks:
+1. `path` is exactly `repo->index_file` (canonical index only)
+2. `GIT_TEST_INDEX_V5` environment variable / `repo->settings.index_use_v5`
 3. Existence of `.git/index-v5-base` file
+
+`INDEX_V5_READ_UNAVAILABLE` is returned only for "v5 not applicable"
+conditions (missing base file, unsupported v5 format version, disabled
+for non-canonical path). Corruption/parse/I/O failures are hard errors
+and must not silently fall back to v4.
 
 ### 3.6 Release / Cleanup
 
@@ -1070,9 +1114,16 @@ freshness check.
 
 2. Detect deletions (scan referenced_bitmap).
 
+   has_deletions = 0
    for i = 0..base_entry_count-1:
        if !referenced_bitmap[i]:
            set delete_bitmap[i]
+           has_deletions = 1
+
+   if !has_deletions:
+       delete_bitmap_size = 0   // omit section entirely
+   else:
+       delete_bitmap_size = ceil(base_entry_count / 8)
 
 3. Write delta:
      a. Header (32 bytes): magic, base_generation, num_replacements,
@@ -1082,15 +1133,19 @@ freshness check.
      d. Addition entries: 88-byte v5_disk_entry for each (sorted by
         name+stage, which they already are from istate->cache[]).
      e. Delta name table: names for replacement and addition entries.
-     f. Delete bitmap: flat bitmap.
+     f. Delete bitmap: flat bitmap, only when delete_bitmap_size > 0.
      g. Extensions (see DECISIONS.md §9 for per-extension rules):
         - TREE: serialize istate->cache_tree via cache_tree_write()
           if istate->cache_changed & CACHE_TREE_CHANGED. The tree
           already reflects partial invalidation. If unchanged,
           inherit from base (omit from delta).
         - FSMN: always write if fsmonitor was active.
-        - REUC: write if istate->resolve_undo changed.
+        - REUC: write payload if `istate->resolve_undo` changed and is
+          non-NULL; emit zero-length REUC tombstone if base had REUC
+          but current state has none.
         - UNTR: write if istate->cache_changed & UNTRACKED_CHANGED.
+        - sdir: omit to inherit; emit zero-length sdir tombstone when
+          sparse marker must be cleared.
 
 4. Atomic rename ".git/index-v5-delta.lock" → ".git/index-v5-delta"
 ```
@@ -1144,6 +1199,18 @@ static int v5_entry_changed(const struct cache_entry *ce,
 ### 4.5 Serializing a `cache_entry` to `v5_disk_entry`
 
 ```c
+/*
+ * Serialize a cache_entry to the v5 on-disk format.
+ *
+ * name_offset: offset into the name table for this entry's name.
+ *   For replacement entries whose name is unchanged from the base,
+ *   pass INDEX_V5_NAME_INHERIT (0xFFFFFFFF) to signal that the
+ *   reader should inherit the name from the base entry (see
+ *   DECISIONS.md §13). The caller is responsible for detecting
+ *   unchanged names and skipping the name table append.
+ */
+#define INDEX_V5_NAME_INHERIT 0xFFFFFFFF
+
 static void v5_write_disk_entry(struct v5_disk_entry *de,
                                 const struct cache_entry *ce,
                                 uint32_t name_offset)
@@ -1182,7 +1249,11 @@ The v5 path acquires `.git/index-v5-delta.lock` inside
 `index_v5_write()`. Canonical order is `index.lock → delta.lock` —
 matching the existing caller pattern, no API changes needed.
 
-Modify `write_locked_index()` to dispatch to v5:
+`v5_write_targets_main_index()` returns true only for writes targeting
+`repo->index_file` (the canonical index). Alternate outputs and temporary
+index files remain on the v4 path.
+Modify `write_locked_index()` to dispatch to v5 **only for canonical
+index writes**:
 
 ```c
 int write_locked_index(struct index_state *istate, struct lock_file *lock,
@@ -1190,20 +1261,17 @@ int write_locked_index(struct index_state *istate, struct lock_file *lock,
 {
     /* ... existing SKIP_IF_UNCHANGED, fsmonitor bitmap checks ... */
 
-    if (istate->v5 && istate->v5->using_v5) {
+    if (istate->v5 && istate->v5->using_v5 &&
+        v5_write_targets_main_index(istate, lock, flags)) {
         int ret = index_v5_write(istate, lock, flags);
         if (ret == INDEX_V5_STALE_BASE)
-            BUG("v5 stale base must be handled by caller");
-        if (ret >= 0)
-            return ret;
-        /*
-         * Hard I/O failure: fall through to v4 write.
-         * This is safe — the in-memory state is valid, just the
-         * v5 files couldn't be written.
-         */
+            return ret; /* caller retries */
+        if (ret < 0)
+            return ret; /* hard failure; do NOT silently fall back to v4 */
+        return ret;
     }
 
-    /* existing v4 write path */
+    /* existing v4 write path (alternate index files, temp outputs, etc.) */
     ...
 }
 ```
@@ -1212,9 +1280,53 @@ int write_locked_index(struct index_state *istate, struct lock_file *lock,
 base was replaced by compaction between read and write). It must NOT
 be handled by silent fallback to v4 — the in-memory state was built
 against a stale base, so writing it as v4 would be equally wrong.
-The caller must re-read the index and retry. Only hard I/O failures
-(`-1`) fall through to v4. See DECISIONS.md §10 for the full error
-taxonomy.
+Likewise, hard v5 write failures (`-1`) must not silently fall back to
+v4, or canonical v5 state can diverge from `.git/index`.
+The caller must re-read the index and retry stale-base races up to
+`INDEX_V5_MAX_RETRIES` (3) attempts. On exhaustion, the caller must
+`die()`. See DECISIONS.md §10 for the full error taxonomy.
+
+**Retry wrapper pattern** (for builtins that need stale-base retry):
+
+```c
+#define INDEX_V5_MAX_RETRIES 3
+
+static int repo_write_index_v5_with_retry(struct repository *repo,
+                                          struct lock_file *lock,
+                                          unsigned flags)
+{
+    int attempts = 0;
+
+    while (1) {
+        int ret = write_locked_index(repo->index, lock, flags);
+        if (ret != INDEX_V5_STALE_BASE)
+            return ret;
+        if (++attempts >= INDEX_V5_MAX_RETRIES)
+            die(_("index-v5: base file replaced %d times during "
+                  "write; giving up"), attempts);
+        /*
+         * Base was replaced by a concurrent compaction.
+         * Release locks, re-read, and retry.
+         */
+        rollback_lock_file(lock);
+        discard_index(repo->index);
+        repo_read_index(repo);
+        repo_hold_locked_index(repo, lock, LOCK_DIE_ON_ERROR);
+        /* Caller's in-memory mutations are lost and must be re-applied.
+         * For stat-refresh (the common case), re-reading is sufficient
+         * because refresh_index() will re-discover the same changes.
+         * For mutating commands (git add), the caller must re-drive
+         * the mutation logic. See §4.9 for per-command guidance. */
+    }
+}
+```
+
+Note: for read-then-write commands (`git status`, `git diff`) that only
+do stat-refresh, the retry is self-contained — re-reading the index and
+re-running `refresh_index()` produces the same result. For mutating
+commands (`git add`, `git rm`), the caller must re-apply mutations after
+re-reading. In practice, `INDEX_V5_STALE_BASE` is extremely rare (it
+requires a concurrent compaction during the brief read-to-write window).
 
 ```c
 int index_v5_write(struct index_state *istate,
@@ -1305,13 +1417,16 @@ The v5 locking model differs from v4:
 | Write (dual-write) | `.git/index.lock` (held by caller, used for v4) | `.git/index-v5-delta.lock` |
 | Compaction | `.git/index.lock` (held by caller) | `.git/index-v5-delta.lock` + `.git/index-v5-base.lock` |
 
-**Canonical lock acquisition order** (always):
+**Canonical lock acquisition order** (always, in this order):
 1. `.git/index.lock` (held by caller via `hold_locked_index()`)
 2. `.git/index-v5-delta.lock` (acquired inside `index_v5_write()`)
+3. `.git/index-v5-base.lock` (acquired inside `index_v5_compact()`,
+   only during compaction)
 
-This matches the existing caller pattern — no API changes needed.
-See [DECISIONS.md §10](DECISIONS.md#decision-10-lock-protocol-and-dual-write-ordering)
-for deadlock analysis and error taxonomy.
+Lock 3 is only ever acquired while locks 1 and 2 are already held.
+No code path acquires these locks in any other order, so the ordering
+is deadlock-free. See [DECISIONS.md §10](DECISIONS.md#decision-10-lock-protocol-and-dual-write-ordering)
+for full analysis and error taxonomy.
 
 ---
 
@@ -1545,19 +1660,20 @@ they can set `index.v5DualWrite = false` to skip the v4 write entirely.
 
 ### 7.4 `GIT_INDEX_FILE` Compatibility
 
-When `GIT_INDEX_FILE` is set and points **outside** the repository's
-git directory, v5 is disabled. This preserves compatibility with tools
-that create temporary index files (e.g., `git stash`, `git difftool`
-use `GIT_INDEX_FILE` to point at temporary files they create — these
-should use v4).
+v5 is enabled only when the operation targets the **canonical index
+path** (`repo->index_file`, typically `.git/index`). Any non-canonical
+index path uses the v4 path, regardless of whether it is inside or
+outside `.git/`.
 
-When `GIT_INDEX_FILE` points to a path inside `.git/` (e.g.,
-`.git/index` itself, which is the default), v5 remains active. This
-allows workflows that explicitly set `GIT_INDEX_FILE=$GIT_DIR/index`
-(common in pre-commit hooks) to benefit from v5.
+Implications:
+- `GIT_INDEX_FILE=$GIT_DIR/index` (canonical) keeps v5 active.
+- `GIT_INDEX_FILE=/tmp/...` or `GIT_INDEX_FILE=.git/some-other-index`
+  disables v5 for that operation.
+- Temporary index snapshots and alternate outputs remain compatible with
+  existing tooling and command internals.
 
-Additionally, `alternate_index_output` (used internally by split-index)
-bypasses v5 — this is handled in `write_locked_index()` dispatch.
+Additionally, `alternate_index_output` (used internally by split-index,
+stash, etc.) bypasses v5 — handled in `write_locked_index()` dispatch.
 
 ### 7.5 Split-Index Interaction
 
@@ -1683,12 +1799,12 @@ test_expect_success 'v5 detects corrupt base (CRC32C mismatch)' '
 
 test_expect_success 'v5 detects corrupt delta (CRC32C mismatch)' '
     ... flip a byte in index-v5-delta ...
-    ... verify delta is treated as absent, base used ...
+    ... verify v5 read fails with corruption error ...
 '
 
 test_expect_success 'v5 detects truncated base file' '
     ... truncate index-v5-base ...
-    ... verify error, fallback to v4 ...
+    ... verify v5 read fails with corruption error ...
 '
 
 test_expect_success 'v5 writer detects stale base after compaction' '
@@ -1727,7 +1843,8 @@ test_expect_success 'convert v4 to v5 and back' '...'
 test_expect_success 'v5 with sparse-checkout' '...'
 test_expect_success 'v5 with fsmonitor' '...'
 test_expect_success 'v5 ignores split-index config' '...'
-test_expect_success 'v5 disabled when GIT_INDEX_FILE is set' '...'
+test_expect_success 'v5 disabled for non-canonical GIT_INDEX_FILE path' '...'
+test_expect_success 'v5 stays active for canonical GIT_INDEX_FILE path' '...'
 test_expect_success 'v5 with unmerged entries (conflict)' '...'
 test_expect_success 'v5 with resolve-undo extension' '...'
 test_expect_success 'v5 with cache-tree' '...'
@@ -1768,7 +1885,39 @@ test_perf 'git add single file (v5)' '
 '
 ```
 
-### 8.6 Existing Test Compatibility
+### 8.6 Fuzz Testing
+
+The v5 parser performs extensive bounds-checking (§3.2 step 6:
+overflow checks via `st_mult()`/`st_add()`, name_offset validation,
+delete_bitmap_size consistency, etc.). A fuzzer is the most effective
+way to validate these checks exhaustively.
+
+**Fuzz targets** (in `oss-fuzz/` or `fuzz/`):
+
+- `fuzz-index-v5-base`: Takes arbitrary bytes as a v5 base file,
+  calls `index_v5_read()` with an empty delta. Must not crash,
+  SIGBUS, or leak. May return an error.
+- `fuzz-index-v5-delta`: Takes arbitrary bytes as a v5 delta file
+  paired with a valid base (generated from a seed corpus). Must not
+  crash or corrupt memory.
+- `fuzz-index-v5-round-trip`: Takes a valid v4 index (from seed
+  corpus), converts to v5, reads back, and asserts entry-level
+  equivalence. Detects serialization/deserialization mismatches.
+
+**Seed corpus**: Generate from existing test repositories. Include:
+- Minimal base (1 entry)
+- Medium base (1K entries) with non-empty delta (replacements,
+  additions, deletions)
+- Base with all extension types populated
+- Base with hash table
+- Delta with `name_offset = 0xFFFFFFFF` sentinel entries (Decision 13)
+
+**Integration**: If the project uses OSS-Fuzz, add the targets to
+the existing `oss-fuzz/` directory. Otherwise, add a
+`t/fuzz/fuzz-index-v5.c` that can be compiled with
+`-fsanitize=fuzzer,address` for local fuzzing.
+
+### 8.7 Existing Test Compatibility
 
 Many existing tests should pass with `GIT_TEST_INDEX_V5=1`. Create a CI
 job that runs the full test suite with v5 enabled, similar to
@@ -2062,9 +2211,9 @@ entries (entries whose mtime matches the index file's mtime). The v5
 delta write must preserve this mechanism.
 
 **Mitigation**: The delta file's mtime serves the same role as the v4
-index's mtime. When writing the delta, entries with mtime equal to the
-delta file's mtime are smudged (same as `ce_smudge_racily_clean_entry()`
-in `do_write_index()`).
+index's mtime. The v5 write path runs the same racy-clean predicate and
+smudge routine as v4 (`!ce_uptodate(ce) && is_racy_timestamp(...)`
+followed by `ce_smudge_racily_clean_entry()`), preserving semantics.
 
 **Residual risk**: Low. The mechanism is well-understood.
 
@@ -2103,11 +2252,11 @@ writes a zero checksum.
 **Risk**: Some commands (stash, difftool) create temporary index files
 via `GIT_INDEX_FILE`. These should not use v5.
 
-**Mitigation**: v5 is disabled when `GIT_INDEX_FILE` points outside
-the repository's git directory (§8.4). Commands like `git stash` and
-`git difftool` set `GIT_INDEX_FILE` to temporary paths outside `.git/`,
-so they automatically use v4. The `alternate_index_output` path in
-`write_locked_index()` also bypasses v5.
+**Mitigation**: v5 is enabled only for canonical index path operations
+(`path == repo->index_file`). Any alternate index path (inside or outside
+`.git/`) uses v4 (§8.4). Commands like `git stash`/`git difftool` use
+non-canonical temporary indexes, so they automatically stay on v4. The
+`alternate_index_output` path in `write_locked_index()` also bypasses v5.
 
 **Residual risk**: Low.
 
