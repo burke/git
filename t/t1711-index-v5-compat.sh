@@ -49,6 +49,17 @@ test_expect_success 'canonical GIT_INDEX_FILE keeps v5 active' '
 	)
 '
 
+test_expect_success 'missing compatibility index disables v5 sidecar reads' '
+	(
+		cd repo &&
+		test_path_is_file .git/index-v5-base &&
+		test_path_is_file .git/index-v5-delta &&
+		rm -f .git/index &&
+		git ls-files >out &&
+		test_must_be_empty out
+	)
+'
+
 test_expect_success 'v5 rejects split-index enablement' '
 	git init split-v5 &&
 	(

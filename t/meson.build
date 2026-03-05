@@ -237,6 +237,8 @@ integration_tests = [
   't1601-index-bogus.sh',
   't1700-split-index.sh',
   't1701-racy-split-index.sh',
+  't1710-index-v5.sh',
+  't1711-index-v5-compat.sh',
   't1800-hook.sh',
   't1900-repo.sh',
   't1901-repo-structure.sh',

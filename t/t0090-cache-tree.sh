@@ -268,13 +268,19 @@ test_expect_success 'no phantom error when switching trees' '
 test_expect_success 'switching trees does not invalidate shared index' '
 	(
 		sane_unset GIT_TEST_SPLIT_INDEX &&
-		git update-index --split-index &&
-		>split &&
-		git add split &&
-		test-tool dump-split-index .git/index | grep -v ^own >before &&
-		git commit -m "as-is" &&
-		test-tool dump-split-index .git/index | grep -v ^own >after &&
-		test_cmp before after
+		if test_bool_env GIT_TEST_INDEX_V5 false
+		then
+			test_must_fail git update-index --split-index 2>err &&
+			grep "cannot use split index with index v5" err
+		else
+			git update-index --split-index &&
+			>split &&
+			git add split &&
+			test-tool dump-split-index .git/index | grep -v ^own >before &&
+			git commit -m "as-is" &&
+			test-tool dump-split-index .git/index | grep -v ^own >after &&
+			test_cmp before after
+		fi
 	)
 '
 

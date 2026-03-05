@@ -22,6 +22,7 @@
 #include "resolve-undo.h"
 #include "thread-utils.h"
 #include "split-index.h"
+#include "sparse-index.h"
 #include "tempfile.h"
 #include "tree.h"
 
@@ -198,6 +199,62 @@ static int v5_name_matches_base(const struct cache_entry *ce,
 	return !memcmp(ce->name,
 		       base_name_table + base_de->name_offset,
 		       base_de->name_len);
+}
+
+static int v5_base_entry_matches_ce(const struct index_v5_state *v5,
+				    uint32_t base_index,
+				    const struct cache_entry *ce)
+{
+	const struct v5_disk_entry *base_de = &v5->base_entries[base_index];
+
+	if ((base_de->ce_flags & CE_STAGEMASK) != (ce->ce_flags & CE_STAGEMASK))
+		return 0;
+	return v5_name_matches_base(ce, base_de, v5->base_name_table);
+}
+
+static int v5_find_base_index(const struct index_v5_state *v5,
+			      const struct cache_entry *ce)
+{
+	if (v5->base_hash_table_valid && v5->base_hash_table_slots) {
+		uint32_t hash = v5->case_folded_hash ?
+			memihash(ce->name, ce_namelen(ce)) :
+			memhash(ce->name, ce_namelen(ce));
+		uint32_t slot = hash & (v5->base_hash_table_slots - 1);
+
+		while (v5->base_hash_table[slot] != UINT32_MAX) {
+			uint32_t base_index = v5->base_hash_table[slot];
+
+			if (base_index < v5->base_entry_count &&
+			    v5_base_entry_matches_ce(v5, base_index, ce))
+				return base_index;
+			slot = (slot + 1) & (v5->base_hash_table_slots - 1);
+		}
+		return -1;
+	}
+
+	{
+		uint32_t left = 0;
+		uint32_t right = v5->base_entry_count;
+		int stage = ce_stage(ce);
+
+		while (left < right) {
+			uint32_t mid = left + (right - left) / 2;
+			const struct v5_disk_entry *base_de = &v5->base_entries[mid];
+			const char *base_name = v5->base_name_table + base_de->name_offset;
+			int base_stage = (base_de->ce_flags & CE_STAGEMASK) >> CE_STAGESHIFT;
+			int cmp = v5_name_stage_compare(ce->name, ce_namelen(ce), stage,
+							base_name, base_de->name_len, base_stage);
+
+			if (cmp < 0)
+				right = mid;
+			else if (cmp > 0)
+				left = mid + 1;
+			else
+				return mid;
+		}
+	}
+
+	return -1;
 }
 
 static int v5_entry_changed(const struct cache_entry *ce,
@@ -520,7 +577,7 @@ static struct cache_entry *v5_materialize_entry(struct mem_pool *pool,
 	ce->ce_mode = de->ce_mode;
 	ce->ce_flags = de->ce_flags;
 	ce->ce_namelen = name_len;
-	ce->index = ce_index;
+	ce->index = 0;
 	memcpy(ce->name, name, name_len + 1);
 	oidread(&ce->oid, de->oid, the_repository->hash_algo);
 
@@ -801,7 +858,8 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 		  const char *delta_path)
 {
 	struct index_v5_state *v5;
-	struct stat base_st, delta_st;
+	struct stat base_st, delta_st, compat_st;
+	int have_compat_st = 0;
 	int fd = -1;
 	int skip_hash;
 	const struct v5_base_header *base_hdr;
@@ -815,6 +873,19 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 	CALLOC_ARRAY(v5, 1);
 	prepare_repo_settings(istate->repo);
 	skip_hash = istate->repo->settings.index_skip_hash;
+
+	if (istate->repo->settings.index_v5_dual_write) {
+		if (stat(istate->repo->index_file, &compat_st)) {
+			if (errno == ENOENT) {
+				free(v5);
+				return INDEX_V5_READ_UNAVAILABLE;
+			}
+			free(v5);
+			return error_errno(_("index-v5: cannot stat %s"),
+					 istate->repo->index_file);
+		}
+		have_compat_st = 1;
+	}
 
 	fd = open(base_path, O_RDONLY);
 	if (fd < 0) {
@@ -1039,13 +1110,10 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 		istate->timestamp.sec = base_st.st_mtime;
 		istate->timestamp.nsec = ST_MTIME_NSEC(base_st);
 	}
-	if (istate->repo->settings.index_v5_dual_write) {
-		struct stat compat_st;
-		if (!stat(istate->repo->index_file, &compat_st)) {
-			istate->timestamp.sec = compat_st.st_mtime;
-			istate->timestamp.nsec = ST_MTIME_NSEC(compat_st);
-			v5_import_compat_extensions(istate);
-		}
+	if (istate->repo->settings.index_v5_dual_write && have_compat_st) {
+		istate->timestamp.sec = compat_st.st_mtime;
+		istate->timestamp.nsec = ST_MTIME_NSEC(compat_st);
+		v5_import_compat_extensions(istate);
 	}
 
 	v5->using_v5 = 1;
@@ -1119,23 +1187,21 @@ static int v5_plan_delta(struct index_state *istate, struct v5_delta_plan *plan)
 
 	for (i = 0; i < istate->cache_nr; i++) {
 		struct cache_entry *ce = istate->cache[i];
-		uint32_t base_index;
+		int base_index;
 		const struct v5_disk_entry *base_de;
 
-		if (!ce->index || ce->index > v5->base_entry_count)
+		base_index = v5_find_base_index(v5, ce);
+		if (base_index < 0)
 			goto addition;
 
-		base_index = ce->index - 1;
 		base_de = &v5->base_entries[base_index];
 
-		if (!v5_name_matches_base(ce, base_de, v5->base_name_table))
-			goto addition;
-
 		if (referenced_size)
-			referenced[base_index / 8] |= (1u << (base_index % 8));
+			referenced[(uint32_t)base_index / 8] |=
+				(1u << ((uint32_t)base_index % 8));
 		if (v5_entry_changed(ce, base_de)) {
 			struct v5_replacement replacement = {
-				.base_index = base_index,
+				.base_index = (uint32_t)base_index,
 				.ce = ce,
 				.inherit_name = 1,
 			};
@@ -1449,12 +1515,33 @@ out:
 	return ret;
 }
 
+static int v5_needs_sparse_recollapse(struct index_state *istate)
+{
+	unsigned int i;
+
+	if (!is_sparse_index_allowed(istate, 0))
+		return 0;
+
+	for (i = 0; i < istate->cache_nr; i++) {
+		const struct cache_entry *ce = istate->cache[i];
+
+		if (S_ISSPARSEDIR(ce->ce_mode) || ce_stage(ce))
+			continue;
+		if (!path_in_sparse_checkout(ce->name, istate))
+			return 1;
+	}
+
+	return 0;
+}
+
 int index_v5_write(struct index_state *istate, unsigned flags)
 {
 	struct v5_delta_plan plan = { 0 };
 	struct lock_file delta_lock = LOCK_INIT;
 	char *delta_path;
 	int ret;
+	int do_compact;
+	int recollapse = 0;
 
 	if (!istate->v5 || !istate->v5->using_v5)
 		return error(_("index-v5: write requested without active v5 index"));
@@ -1466,12 +1553,26 @@ int index_v5_write(struct index_state *istate, unsigned flags)
 		return ret;
 	}
 
+	if (istate->sparse_index != INDEX_EXPANDED)
+		recollapse = v5_needs_sparse_recollapse(istate);
+
+	if (istate->sparse_index != INDEX_EXPANDED && recollapse) {
+		istate->sparse_index = INDEX_PARTIALLY_SPARSE;
+		ret = convert_to_sparse(istate, 0);
+		if (ret) {
+			warning(_("failed to convert to a sparse-index"));
+			goto out;
+		}
+	}
+
 	v5_smudge_racy_entries(istate);
 	ret = v5_plan_delta(istate, &plan);
 	if (ret)
 		goto out;
 
-	if (v5_should_compact(istate, &plan))
+	do_compact = v5_should_compact(istate, &plan);
+
+	if (do_compact)
 		ret = v5_compact_locked(istate, &delta_lock);
 	else
 		ret = v5_write_delta_locked(istate, &delta_lock, &plan);
