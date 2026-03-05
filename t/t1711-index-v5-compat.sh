@@ -122,4 +122,41 @@ test_expect_success 'v5 handles unmerged entries' '
 	)
 '
 
+test_expect_success 'v5 preserves compatibility index version selection' '
+	git init version-v5 &&
+	(
+		cd version-v5 &&
+		echo one >one &&
+		git add one &&
+		git commit -m one >/dev/null &&
+		git update-index --convert-to-v5 &&
+		git config index.useV5 true &&
+		git update-index --index-version 4 &&
+		test "$(git update-index --show-index-version)" = 4 &&
+		git update-index --index-version 2 &&
+		test "$(git update-index --show-index-version)" = 2
+	)
+'
+
+test_expect_success 'v5 imports fsmonitor extension state from compat index' '
+	git init fsm-v5 &&
+	(
+		cd fsm-v5 &&
+		echo one >one &&
+		git add one &&
+		git commit -m one >/dev/null &&
+		git config core.fsmonitor .git/hooks/fsmonitor-test &&
+		cat >.git/hooks/fsmonitor-test <<-\EOF &&
+		#!/bin/sh
+		printf "last_update_token\\0"
+		EOF
+		chmod +x .git/hooks/fsmonitor-test &&
+		git update-index --convert-to-v5 &&
+		git config index.useV5 true &&
+		git update-index --fsmonitor &&
+		test-tool dump-fsmonitor >actual &&
+		grep "^fsmonitor last update" actual
+	)
+'
+
 test_done

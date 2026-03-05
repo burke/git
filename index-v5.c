@@ -2,9 +2,12 @@
 
 #include "git-compat-util.h"
 #include "abspath.h"
+#include "cache-tree.h"
 #include "config.h"
 #include "dir.h"
 #include "environment.h"
+#include "ewah/ewok.h"
+#include "fsmonitor-ll.h"
 #include "gettext.h"
 #include "git-zlib.h"
 #include "hashmap.h"
@@ -16,6 +19,7 @@
 #include "read-cache.h"
 #include "repo-settings.h"
 #include "repository.h"
+#include "resolve-undo.h"
 #include "thread-utils.h"
 #include "split-index.h"
 #include "tempfile.h"
@@ -674,6 +678,75 @@ cleanup:
 	return ret;
 }
 
+static int v5_same_cache_entry_identity(const struct cache_entry *a,
+					const struct cache_entry *b)
+{
+	if (ce_namelen(a) != ce_namelen(b))
+		return 0;
+	if ((a->ce_flags & CE_STAGEMASK) != (b->ce_flags & CE_STAGEMASK))
+		return 0;
+	return !memcmp(a->name, b->name, ce_namelen(a));
+}
+
+static void v5_fsmonitor_mark_dirty(size_t pos, void *payload)
+{
+	struct index_state *istate = payload;
+
+	if (pos < istate->cache_nr)
+		istate->cache[pos]->ce_flags &= ~CE_FSMONITOR_VALID;
+}
+
+static void v5_import_compat_extensions(struct index_state *istate)
+{
+	struct repository *repo = istate->repo;
+	struct index_state compat = INDEX_STATE_INIT(repo);
+	unsigned int i;
+	int entries_match = 1;
+
+	if (do_read_index(&compat, repo->index_file, 1) < 0)
+		goto out;
+
+	cache_tree_free(&istate->cache_tree);
+	istate->cache_tree = compat.cache_tree;
+	compat.cache_tree = NULL;
+
+	resolve_undo_clear_index(istate);
+	istate->resolve_undo = compat.resolve_undo;
+	compat.resolve_undo = NULL;
+
+	free_untracked_cache(istate->untracked);
+	istate->untracked = compat.untracked;
+	compat.untracked = NULL;
+
+	remove_fsmonitor(istate);
+	istate->fsmonitor_last_update = compat.fsmonitor_last_update;
+	compat.fsmonitor_last_update = NULL;
+	istate->fsmonitor_dirty = compat.fsmonitor_dirty;
+	compat.fsmonitor_dirty = NULL;
+	istate->fsmonitor_has_run_once = compat.fsmonitor_has_run_once;
+
+	if (compat.cache_nr != istate->cache_nr)
+		entries_match = 0;
+	for (i = 0; entries_match && i < istate->cache_nr; i++) {
+		if (!v5_same_cache_entry_identity(compat.cache[i], istate->cache[i]))
+			entries_match = 0;
+	}
+	if (entries_match && istate->fsmonitor_last_update) {
+		for (i = 0; i < istate->cache_nr; i++) {
+			if (S_ISGITLINK(istate->cache[i]->ce_mode))
+				continue;
+			istate->cache[i]->ce_flags |= CE_FSMONITOR_VALID;
+		}
+		if (istate->fsmonitor_dirty)
+			ewah_each_bit(istate->fsmonitor_dirty,
+				      v5_fsmonitor_mark_dirty,
+				      istate);
+	}
+
+out:
+	release_index(&compat);
+}
+
 void index_v5_release_state(struct index_state *istate)
 {
 	if (!istate || !istate->v5)
@@ -971,6 +1044,7 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 		if (!stat(istate->repo->index_file, &compat_st)) {
 			istate->timestamp.sec = compat_st.st_mtime;
 			istate->timestamp.nsec = ST_MTIME_NSEC(compat_st);
+			v5_import_compat_extensions(istate);
 		}
 	}
 
