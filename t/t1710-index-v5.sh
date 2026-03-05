@@ -60,4 +60,25 @@ test_expect_success 'compact-v5 produces empty delta and bumps generation' '
 	)
 '
 
+test_expect_success 'v5 read path handles forced threaded materialization' '
+	(
+		cd repo &&
+		i=1 &&
+		while test $i -le 200
+		do
+			echo "$i" >"bulk-$i" || return 1
+			i=$((i + 1))
+		done &&
+		git add bulk-* &&
+		git commit -m bulk >/dev/null &&
+		git update-index --convert-to-v5 &&
+		GIT_TEST_INDEX_V5=1 \
+		GIT_TEST_INDEX_THREADS=2 \
+		GIT_TEST_INDEX_V5_THREAD_COST=1 \
+		git -c index.useV5=true ls-files >ls.out &&
+		grep "^bulk-200$" ls.out &&
+		test_line_count = 202 ls.out
+	)
+'
+
 test_done

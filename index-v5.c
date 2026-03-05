@@ -2,6 +2,7 @@
 
 #include "git-compat-util.h"
 #include "abspath.h"
+#include "config.h"
 #include "dir.h"
 #include "environment.h"
 #include "gettext.h"
@@ -15,6 +16,7 @@
 #include "read-cache.h"
 #include "repo-settings.h"
 #include "repository.h"
+#include "thread-utils.h"
 #include "split-index.h"
 #include "tempfile.h"
 #include "tree.h"
@@ -47,6 +49,24 @@ struct v5_delta_plan {
 	uint32_t delete_bitmap_size;
 	uint32_t nr_deletions;
 };
+
+struct v5_materialize_item {
+	const struct v5_disk_entry *de;
+	const char *name_table;
+	uint32_t ce_index;
+};
+
+struct v5_materialize_thread {
+	pthread_t thread;
+	const struct index_v5_state *v5;
+	const struct v5_materialize_item *items;
+	uint32_t count;
+	struct mem_pool pool;
+	struct cache_entry **out;
+	int error;
+};
+
+#define INDEX_V5_THREAD_COST 10000
 
 static uint32_t v5_next_power_of_two(uint32_t value)
 {
@@ -434,7 +454,7 @@ static int v5_base_entry_deleted(const struct index_v5_state *v5, uint32_t base_
 		  (1u << (base_index % 8)));
 }
 
-static struct cache_entry *v5_materialize_entry(struct index_state *istate,
+static struct cache_entry *v5_materialize_entry(struct mem_pool *pool,
 					const struct index_v5_state *v5,
 					const struct v5_disk_entry *de,
 					const char *name_table,
@@ -461,7 +481,7 @@ static struct cache_entry *v5_materialize_entry(struct index_state *istate,
 		name = name_table + de->name_offset;
 	}
 
-	ce = make_empty_cache_entry(istate, name_len);
+	ce = make_empty_transient_cache_entry(name_len, pool);
 	ce->ce_stat_data.sd_ctime.sec = de->sd_ctime_sec;
 	ce->ce_stat_data.sd_ctime.nsec = de->sd_ctime_nsec;
 	ce->ce_stat_data.sd_mtime.sec = de->sd_mtime_sec;
@@ -479,6 +499,157 @@ static struct cache_entry *v5_materialize_entry(struct index_state *istate,
 	oidread(&ce->oid, de->oid, the_repository->hash_algo);
 
 	return ce;
+}
+
+static void *v5_materialize_thread(void *data)
+{
+	struct v5_materialize_thread *t = data;
+	uint32_t i;
+
+	CALLOC_ARRAY(t->out, t->count);
+	for (i = 0; i < t->count; i++) {
+		const struct v5_materialize_item *item = &t->items[i];
+
+		t->out[i] = v5_materialize_entry(&t->pool, t->v5, item->de,
+						 item->name_table, item->ce_index);
+		if (!t->out[i]) {
+			t->error = 1;
+			break;
+		}
+	}
+
+	return NULL;
+}
+
+static unsigned int v5_materialize_thread_count(uint32_t nr_items)
+{
+	int nr_threads;
+	unsigned long thread_cost;
+
+	if (!HAVE_THREADS)
+		return 1;
+
+	if (repo_config_get_index_threads(the_repository, &nr_threads))
+		nr_threads = 1;
+
+	if (!nr_threads)
+		nr_threads = online_cpus();
+	if (nr_threads < 1)
+		nr_threads = 1;
+
+	thread_cost = git_env_ulong("GIT_TEST_INDEX_V5_THREAD_COST",
+				    INDEX_V5_THREAD_COST);
+	if (!thread_cost)
+		thread_cost = INDEX_V5_THREAD_COST;
+
+	if (nr_threads > (int)(nr_items / thread_cost))
+		nr_threads = nr_items / thread_cost;
+	if (nr_threads < 1)
+		nr_threads = 1;
+
+	return nr_threads;
+}
+
+static int v5_materialize_entries(struct index_state *istate,
+				  const struct index_v5_state *v5,
+				  const struct v5_materialize_item *items,
+				  uint32_t nr_items)
+{
+	unsigned int nr_threads;
+	unsigned int t, started = 0;
+	uint32_t out = 0;
+	struct v5_materialize_thread *threads = NULL;
+	int ret = 0;
+
+	if (!istate->ce_mem_pool) {
+		CALLOC_ARRAY(istate->ce_mem_pool, 1);
+		mem_pool_init(istate->ce_mem_pool, 0);
+	}
+
+	if (!nr_items)
+		return 0;
+
+	nr_threads = v5_materialize_thread_count(nr_items);
+	if (nr_threads > nr_items)
+		nr_threads = nr_items;
+
+	if (nr_threads <= 1) {
+		for (out = 0; out < nr_items; out++) {
+			const struct v5_materialize_item *item = &items[out];
+			struct cache_entry *ce;
+
+			ce = v5_materialize_entry(istate->ce_mem_pool, v5, item->de,
+						  item->name_table, item->ce_index);
+			if (!ce)
+				return error(_("index-v5: malformed entry data"));
+			istate->cache[out] = ce;
+			if (S_ISSPARSEDIR(ce->ce_mode))
+				istate->sparse_index = INDEX_COLLAPSED;
+		}
+		return 0;
+	}
+
+	CALLOC_ARRAY(threads, nr_threads);
+
+	{
+		uint32_t start = 0;
+		uint32_t base_count = nr_items / nr_threads;
+		uint32_t remainder = nr_items % nr_threads;
+
+		for (t = 0; t < nr_threads; t++) {
+			uint32_t count = base_count + (t < remainder);
+
+			threads[t].v5 = v5;
+			threads[t].items = items + start;
+			threads[t].count = count;
+			mem_pool_init(&threads[t].pool, 0);
+			start += count;
+
+			if (pthread_create(&threads[t].thread, NULL,
+					   v5_materialize_thread, &threads[t])) {
+				ret = error(_("index-v5: failed to spawn materialization thread"));
+				goto join_threads;
+			}
+			started++;
+		}
+	}
+
+join_threads:
+	for (t = 0; t < started; t++)
+		pthread_join(threads[t].thread, NULL);
+
+	if (ret)
+		goto cleanup;
+
+	for (t = 0; t < started; t++) {
+		if (threads[t].error) {
+			ret = error(_("index-v5: malformed entry data"));
+			goto cleanup;
+		}
+	}
+
+	for (t = 0; t < started; t++) {
+		uint32_t i;
+		for (i = 0; i < threads[t].count; i++) {
+			struct cache_entry *ce = threads[t].out[i];
+			istate->cache[out++] = ce;
+			if (S_ISSPARSEDIR(ce->ce_mode))
+				istate->sparse_index = INDEX_COLLAPSED;
+		}
+		mem_pool_combine(istate->ce_mem_pool, &threads[t].pool);
+	}
+
+cleanup:
+	for (t = 0; t < started; t++) {
+		if (ret)
+			mem_pool_discard(&threads[t].pool, 0);
+		free(threads[t].out);
+	}
+	for (; t < nr_threads; t++)
+		mem_pool_discard(&threads[t].pool, 0);
+	free(threads);
+
+	return ret;
 }
 
 void index_v5_release_state(struct index_state *istate)
@@ -545,6 +716,7 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 	size_t base_name_table_size = 0;
 	int has_delta = 0;
 	uint32_t i, r, a, out;
+	struct v5_materialize_item *items = NULL;
 	int ret;
 
 	CALLOC_ARRAY(v5, 1);
@@ -684,6 +856,8 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 	istate->cache_alloc = v5->base_entry_count + v5->num_additions;
 	CALLOC_ARRAY(istate->cache, istate->cache_alloc);
 
+	ALLOC_ARRAY(items, istate->cache_alloc);
+
 	out = 0;
 	r = 0;
 	a = 0;
@@ -698,15 +872,9 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 			if (cmp >= 0)
 				break;
 
-			istate->cache[out] = v5_materialize_entry(istate, v5, add_de,
-							 v5->delta_name_table,
-							 0);
-			if (!istate->cache[out]) {
-				ret = error(_("index-v5: failed to materialize addition"));
-				goto fail;
-			}
-			if (S_ISSPARSEDIR(istate->cache[out]->ce_mode))
-				istate->sparse_index = INDEX_COLLAPSED;
+			items[out].de = add_de;
+			items[out].name_table = v5->delta_name_table;
+			items[out].ce_index = 0;
 			out++;
 			a++;
 		}
@@ -721,36 +889,23 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 		}
 
 		if (r < v5->num_replacements && v5->delta_replacement_indices[r] == i) {
-			istate->cache[out] = v5_materialize_entry(istate, v5,
-							 &v5->delta_replacements[r],
-							 v5->delta_name_table,
-							 i + 1);
+			items[out].de = &v5->delta_replacements[r];
+			items[out].name_table = v5->delta_name_table;
+			items[out].ce_index = i + 1;
 			r++;
 		} else {
-			istate->cache[out] = v5_materialize_entry(istate, v5, base_de,
-							 v5->base_name_table,
-							 i + 1);
+			items[out].de = base_de;
+			items[out].name_table = v5->base_name_table;
+			items[out].ce_index = i + 1;
 		}
-		if (!istate->cache[out]) {
-			ret = error(_("index-v5: failed to materialize entry"));
-			goto fail;
-		}
-		if (S_ISSPARSEDIR(istate->cache[out]->ce_mode))
-			istate->sparse_index = INDEX_COLLAPSED;
 		out++;
 	}
 
 	while (a < v5->num_additions) {
 		const struct v5_disk_entry *add_de = &v5->delta_additions[a];
-		istate->cache[out] = v5_materialize_entry(istate, v5, add_de,
-						 v5->delta_name_table,
-						 0);
-		if (!istate->cache[out]) {
-			ret = error(_("index-v5: failed to materialize trailing addition"));
-			goto fail;
-		}
-		if (S_ISSPARSEDIR(istate->cache[out]->ce_mode))
-			istate->sparse_index = INDEX_COLLAPSED;
+		items[out].de = add_de;
+		items[out].name_table = v5->delta_name_table;
+		items[out].ce_index = 0;
 		out++;
 		a++;
 	}
@@ -758,6 +913,11 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 		ret = error(_("index-v5: replacement index array did not fully apply"));
 		goto fail;
 	}
+
+	ret = v5_materialize_entries(istate, v5, items, out);
+	if (ret)
+		goto fail;
+	FREE_AND_NULL(items);
 
 	istate->cache_nr = out;
 	istate->initialized = 1;
@@ -777,6 +937,7 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 	return INDEX_V5_READ_OK;
 
 unavailable:
+	FREE_AND_NULL(items);
 	if (fd >= 0)
 		close(fd);
 	if (v5) {
@@ -789,6 +950,7 @@ unavailable:
 	return INDEX_V5_READ_UNAVAILABLE;
 
 fail:
+	FREE_AND_NULL(items);
 	if (fd >= 0)
 		close(fd);
 	if (istate->ce_mem_pool) {

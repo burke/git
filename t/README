@@ -375,6 +375,10 @@ checks, for example:
 
     $ GIT_TEST_INDEX_V5=1 make -C t test
 
+GIT_TEST_INDEX_V5_THREAD_COST=<n> overrides the minimum number of index
+entries per thread before index-v5 read materialization uses multiple
+threads. This is intended for testing thread-scheduling behavior.
+
 GIT_TEST_PROTOCOL_VERSION=<n>, when set, makes 'protocol.version'
 default to n.
 
