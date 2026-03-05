@@ -41,3 +41,17 @@ index.skipHash::
 If you enable `index.skipHash`, then Git clients older than 2.13.0 will
 refuse to parse the index and Git clients older than 2.40.0 will report an
 error during `git fsck`.
+
+index.useV5::
+	When enabled, Git will try to use the index v5 base+delta files
+	(`index-v5-base` and `index-v5-delta`) when reading the canonical
+	index path. Defaults to 'false'.
+
+index.v5CompactThreshold::
+	Controls when inline compaction is triggered for index v5 writes.
+	The value is interpreted as a percentage of base entries represented
+	in the delta (replacements + additions + deletions). Defaults to 20.
+
+index.v5DualWrite::
+	When index v5 is active, also write a traditional `.git/index` file
+	for compatibility with older tools. Defaults to 'true'.

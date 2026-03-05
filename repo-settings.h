@@ -53,6 +53,9 @@ struct repo_settings {
 
 	int index_version;
 	int index_skip_hash;
+	int index_use_v5;
+	int index_v5_compact_threshold;
+	int index_v5_dual_write;
 	enum untracked_cache_setting core_untracked_cache;
 
 	int pack_use_sparse;
@@ -72,6 +75,8 @@ struct repo_settings {
 #define REPO_SETTINGS_INIT { \
 	.shared_repository = -1, \
 	.index_version = -1, \
+	.index_v5_compact_threshold = 20, \
+	.index_v5_dual_write = 1, \
 	.core_untracked_cache = UNTRACKED_CACHE_KEEP, \
 	.fetch_negotiation_algorithm = FETCH_NEGOTIATION_CONSECUTIVE, \
 	.warn_ambiguous_refs = -1, \

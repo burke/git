@@ -26,6 +26,7 @@ SYNOPSIS
 	     [--info-only] [--index-info]
 	     [-z] [--stdin] [--index-version <n>]
 	     [--show-index-version]
+	     [--convert-to-v5] [--convert-from-v5] [--compact-v5]
 	     [--verbose]
 	     [--] [<file>...]
 
@@ -180,6 +181,17 @@ it should be considered mature technology these days.
 --show-index-version::
 	Report the index format version used by the on-disk index file.
 	See `--index-version` above.
+
+--convert-to-v5::
+	Write the current index into index v5 (`index-v5-base` +
+	`index-v5-delta`) files.
+
+--convert-from-v5::
+	Remove index v5 files and write a traditional index file.
+
+--compact-v5::
+	Force an index-v5 compaction, merging current delta changes into a
+	new base file.
 
 -z::
 	Only meaningful with `--stdin` or `--index-info`; paths are

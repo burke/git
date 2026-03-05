@@ -139,6 +139,7 @@ struct split_index;
 struct untracked_cache;
 struct progress;
 struct pattern_list;
+struct index_v5_state;
 
 enum sparse_index_mode {
 	/*
@@ -170,6 +171,7 @@ struct index_state {
 	struct string_list *resolve_undo;
 	struct cache_tree *cache_tree;
 	struct split_index *split_index;
+	struct index_v5_state *v5;
 	struct cache_time timestamp;
 	unsigned name_hash_initialized : 1,
 		 initialized : 1,

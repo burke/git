@@ -31,6 +31,7 @@
 #include "path.h"
 #include "preload-index.h"
 #include "read-cache.h"
+#include "index-v5.h"
 #include "repository.h"
 #include "resolve-undo.h"
 #include "revision.h"
@@ -139,6 +140,9 @@ static void set_index_entry(struct index_state *istate, int nr, struct cache_ent
 static void replace_index_entry(struct index_state *istate, int nr, struct cache_entry *ce)
 {
 	struct cache_entry *old = istate->cache[nr];
+
+	if (old->index && !ce->index)
+		ce->index = old->index;
 
 	replace_index_entry_in_base(istate, old, ce);
 	remove_name_hash(istate, old);
@@ -1916,6 +1920,11 @@ static void tweak_untracked_cache(struct index_state *istate)
 
 static void tweak_split_index(struct index_state *istate)
 {
+	if (istate->v5 && istate->v5->using_v5) {
+		remove_split_index(istate);
+		return;
+	}
+
 	switch (repo_config_get_split_index(the_repository)) {
 	case -1: /* unset: do nothing */
 		break;
@@ -2341,10 +2350,31 @@ int read_index_from(struct index_state *istate, const char *path,
 	int ret;
 	char *base_oid_hex;
 	char *base_path;
+	char *v5_base_path = NULL;
+	char *v5_delta_path = NULL;
 
 	/* istate->initialized covers both .git/index and .git/sharedindex.xxx */
 	if (istate->initialized)
 		return istate->cache_nr;
+
+	if (should_use_index_v5(istate->repo, path)) {
+		v5_base_path = xstrfmt("%s/index-v5-base", gitdir);
+		v5_delta_path = xstrfmt("%s/index-v5-delta", gitdir);
+		ret = index_v5_read(istate, v5_base_path, v5_delta_path);
+		if (ret == INDEX_V5_READ_OK) {
+			post_read_index_from(istate);
+			free(v5_base_path);
+			free(v5_delta_path);
+			return ret;
+		}
+		if (ret != INDEX_V5_READ_UNAVAILABLE) {
+			free(v5_base_path);
+			free(v5_delta_path);
+			die(_("index-v5: failed to read canonical v5 index"));
+		}
+		FREE_AND_NULL(v5_base_path);
+		FREE_AND_NULL(v5_delta_path);
+	}
 
 	/*
 	 * TODO trace2: replace "the_repository" with the actual repo instance
@@ -2432,6 +2462,7 @@ void release_index(struct index_state *istate)
 	cache_tree_free(&(istate->cache_tree));
 	free(istate->fsmonitor_last_update);
 	free(istate->cache);
+	index_v5_release_state(istate);
 	discard_split_index(istate);
 	free_untracked_cache(istate->untracked);
 
@@ -2459,25 +2490,63 @@ void discard_index(struct index_state *istate)
  * associated with this index, or by a referenced
  * split index.
  */
+static int cache_entry_in_v5_mmap(const struct index_state *istate,
+				      const struct cache_entry *ce)
+{
+	const char *addr = (const char *)ce;
+	const char *start;
+	const char *end;
+
+	if (!istate->v5)
+		return 0;
+
+	if (istate->v5->base_mmap) {
+		start = (const char *)istate->v5->base_mmap;
+		end = start + istate->v5->base_mmap_size;
+		if (addr >= start && addr < end)
+			return 1;
+	}
+
+	if (istate->v5->delta_mmap) {
+		start = (const char *)istate->v5->delta_mmap;
+		end = start + istate->v5->delta_mmap_size;
+		if (addr >= start && addr < end)
+			return 1;
+	}
+
+	return 0;
+}
+
+static int cache_entry_is_valid(const struct index_state *istate,
+				const struct cache_entry *ce)
+{
+	if (istate->ce_mem_pool &&
+	    mem_pool_contains(istate->ce_mem_pool, (void *)ce))
+		return 1;
+
+	if (istate->split_index &&
+	    istate->split_index->base &&
+	    istate->split_index->base->ce_mem_pool &&
+	    mem_pool_contains(istate->split_index->base->ce_mem_pool,
+			      (void *)ce))
+		return 1;
+
+	if (cache_entry_in_v5_mmap(istate, ce))
+		return 1;
+
+	return 0;
+}
+
 void validate_cache_entries(const struct index_state *istate)
 {
 	int i;
 
-	if (!should_validate_cache_entries() ||!istate || !istate->initialized)
+	if (!should_validate_cache_entries() || !istate || !istate->initialized)
 		return;
 
 	for (i = 0; i < istate->cache_nr; i++) {
-		if (!istate) {
+		if (!cache_entry_is_valid(istate, istate->cache[i]))
 			BUG("cache entry is not allocated from expected memory pool");
-		} else if (!istate->ce_mem_pool ||
-			!mem_pool_contains(istate->ce_mem_pool, istate->cache[i])) {
-			if (!istate->split_index ||
-				!istate->split_index->base ||
-				!istate->split_index->base->ce_mem_pool ||
-				!mem_pool_contains(istate->split_index->base->ce_mem_pool, istate->cache[i])) {
-				BUG("cache entry is not allocated from expected memory pool");
-			}
-		}
 	}
 
 	if (istate->split_index)
@@ -2722,6 +2791,15 @@ out:
 
 static int repo_verify_index(struct repository *repo)
 {
+	if (repo->index && repo->index->v5 && repo->index->v5->using_v5) {
+		char *base_path = repo_git_path(repo, "index-v5-base");
+		char *delta_path = repo_git_path(repo, "index-v5-delta");
+		int ret = index_v5_verify_index(repo->index, base_path, delta_path);
+		free(base_path);
+		free(delta_path);
+		return ret;
+	}
+
 	return verify_index_from(repo->index, repo->index_file);
 }
 
@@ -3307,10 +3385,46 @@ static int too_many_not_shared_entries(struct index_state *istate)
 	return (int64_t)istate->cache_nr * max_split < (int64_t)not_shared * 100;
 }
 
+enum index_write_strategy {
+	WRITE_STRATEGY_FULL_INDEX = 0,
+	WRITE_STRATEGY_SPLIT_INDEX,
+	WRITE_STRATEGY_SPLIT_INDEX_WITH_SHARED,
+};
+
+static enum index_write_strategy choose_write_strategy(struct index_state *istate,
+					      int test_split_index_env)
+{
+	struct split_index *si = istate->split_index;
+
+	if ((!si && !test_split_index_env) ||
+	    alternate_index_output ||
+	    (istate->cache_changed & ~EXTMASK))
+		return WRITE_STRATEGY_FULL_INDEX;
+
+	if (test_split_index_env) {
+		if (!si) {
+			si = init_split_index(istate);
+			istate->cache_changed |= SPLIT_INDEX_ORDERED;
+		} else {
+			int v = si->base_oid.hash[0];
+			if ((v & 15) < 6)
+				istate->cache_changed |= SPLIT_INDEX_ORDERED;
+		}
+	}
+	if (too_many_not_shared_entries(istate))
+		istate->cache_changed |= SPLIT_INDEX_ORDERED;
+
+	if (istate->cache_changed & SPLIT_INDEX_ORDERED)
+		return WRITE_STRATEGY_SPLIT_INDEX_WITH_SHARED;
+
+	return WRITE_STRATEGY_SPLIT_INDEX;
+}
+
 int write_locked_index(struct index_state *istate, struct lock_file *lock,
 		       unsigned flags)
 {
 	int new_shared_index, ret, test_split_index_env;
+	enum index_write_strategy strategy;
 	struct split_index *si = istate->split_index;
 
 	if (git_env_bool("GIT_TEST_CHECK_CACHE_TREE", 0) &&
@@ -3326,30 +3440,34 @@ int write_locked_index(struct index_state *istate, struct lock_file *lock,
 	if (istate->fsmonitor_last_update)
 		fill_fsmonitor_bitmap(istate);
 
-	test_split_index_env = git_env_bool("GIT_TEST_SPLIT_INDEX", 0);
+	prepare_repo_settings(istate->repo);
+	if (!alternate_index_output &&
+	    should_use_index_v5(istate->repo, istate->repo->index_file) &&
+	    istate->v5 && istate->v5->using_v5) {
+		ret = index_v5_write(istate, flags);
+		if (ret)
+			goto out;
 
-	if ((!si && !test_split_index_env) ||
-	    alternate_index_output ||
-	    (istate->cache_changed & ~EXTMASK)) {
+		if (!istate->repo->settings.index_v5_dual_write) {
+			ret = 0;
+			goto out;
+		}
+
 		ret = do_write_locked_index(istate, lock, flags,
 					    ~WRITE_SPLIT_INDEX_EXTENSION);
 		goto out;
 	}
 
-	if (test_split_index_env) {
-		if (!si) {
-			si = init_split_index(istate);
-			istate->cache_changed |= SPLIT_INDEX_ORDERED;
-		} else {
-			int v = si->base_oid.hash[0];
-			if ((v & 15) < 6)
-				istate->cache_changed |= SPLIT_INDEX_ORDERED;
-		}
+	test_split_index_env = git_env_bool("GIT_TEST_SPLIT_INDEX", 0);
+	strategy = choose_write_strategy(istate, test_split_index_env);
+	si = istate->split_index;
+	if (strategy == WRITE_STRATEGY_FULL_INDEX) {
+		ret = do_write_locked_index(istate, lock, flags,
+					    ~WRITE_SPLIT_INDEX_EXTENSION);
+		goto out;
 	}
-	if (too_many_not_shared_entries(istate))
-		istate->cache_changed |= SPLIT_INDEX_ORDERED;
 
-	new_shared_index = istate->cache_changed & SPLIT_INDEX_ORDERED;
+	new_shared_index = strategy == WRITE_STRATEGY_SPLIT_INDEX_WITH_SHARED;
 
 	if (new_shared_index) {
 		struct tempfile *temp;

@@ -6,6 +6,7 @@
 #include "hash.h"
 #include "mem-pool.h"
 #include "read-cache-ll.h"
+#include "index-v5.h"
 #include "split-index.h"
 #include "strbuf.h"
 #include "ewah/ewok.h"
@@ -15,6 +16,8 @@ struct split_index *init_split_index(struct index_state *istate)
 	if (!istate->split_index) {
 		if (istate->sparse_index)
 			die(_("cannot use split index with a sparse index"));
+		if (istate->v5 && istate->v5->using_v5)
+			die(_("cannot use split index with index v5"));
 
 		CALLOC_ARRAY(istate->split_index, 1);
 		istate->split_index->refcount = 1;

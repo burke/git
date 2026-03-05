@@ -40,6 +40,7 @@ static struct test_cmd cmds[] = {
 	{ "hash-speed", cmd__hash_speed },
 	{ "hexdump", cmd__hexdump },
 	{ "json-writer", cmd__json_writer },
+	{ "index-v5", cmd__index_v5 },
 	{ "lazy-init-name-hash", cmd__lazy_init_name_hash },
 	{ "match-trees", cmd__match_trees },
 	{ "mergesort", cmd__mergesort },

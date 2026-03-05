@@ -79,6 +79,12 @@ void prepare_repo_settings(struct repository *r)
 	repo_cfg_bool(r, "core.multipackindex", &r->settings.core_multi_pack_index, 1);
 	repo_cfg_bool(r, "index.sparse", &r->settings.sparse_index, 0);
 	repo_cfg_bool(r, "index.skiphash", &r->settings.index_skip_hash, r->settings.index_skip_hash);
+	repo_cfg_bool(r, "index.usev5", &r->settings.index_use_v5, 0);
+	repo_cfg_int(r, "index.v5compactthreshold",
+		     &r->settings.index_v5_compact_threshold,
+		     r->settings.index_v5_compact_threshold);
+	repo_cfg_bool(r, "index.v5dualwrite", &r->settings.index_v5_dual_write,
+		      r->settings.index_v5_dual_write);
 	repo_cfg_bool(r, "pack.readreverseindex", &r->settings.pack_read_reverse_index, 1);
 	repo_cfg_bool(r, "pack.usebitmapboundarytraversal",
 		      &r->settings.pack_use_bitmap_boundary_traversal,

@@ -360,6 +360,7 @@ libgit_sources = [
   'hex-ll.c',
   'hook.c',
   'ident.c',
+  'index-v5.c',
   'json-writer.c',
   'kwset.c',
   'levenshtein.c',

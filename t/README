@@ -368,6 +368,10 @@ excluded as so much relies on it, but this might change in the future.
 GIT_TEST_SPLIT_INDEX=<boolean> forces split-index mode on the whole
 test suite. Accept any boolean values that are accepted by git-config.
 
+GIT_TEST_INDEX_V5=<boolean> forces index-v5 mode for operations on the
+canonical index path (`$GIT_DIR/index`). Alternate index paths still use
+the traditional index format.
+
 GIT_TEST_PROTOCOL_VERSION=<n>, when set, makes 'protocol.version'
 default to n.
 

@@ -25,6 +25,7 @@
 #include "pathspec.h"
 #include "dir.h"
 #include "read-cache.h"
+#include "index-v5.h"
 #include "setup.h"
 #include "sparse-index.h"
 #include "split-index.h"
@@ -927,6 +928,9 @@ int cmd_update_index(int argc,
 	int split_index = -1;
 	int force_write = 0;
 	int fsmonitor = -1;
+	int convert_to_v5 = 0;
+	int convert_from_v5 = 0;
+	int compact_v5 = 0;
 	struct lock_file lock_file = LOCK_INIT;
 	struct parse_opt_ctx_t ctx;
 	strbuf_getline_fn getline_fn;
@@ -1062,6 +1066,12 @@ int cmd_update_index(int argc,
 			    N_("report on-disk index format version"), -1),
 		OPT_BOOL(0, "split-index", &split_index,
 			N_("enable or disable split index")),
+		OPT_BOOL(0, "convert-to-v5", &convert_to_v5,
+			N_("convert the index to v5 format")),
+		OPT_BOOL(0, "convert-from-v5", &convert_from_v5,
+			N_("convert the index from v5 to the traditional format")),
+		OPT_BOOL(0, "compact-v5", &compact_v5,
+			N_("compact v5 delta entries into the base file")),
 		OPT_BOOL(0, "untracked-cache", &untracked_cache,
 			N_("enable/disable untracked cache")),
 		OPT_SET_INT(0, "test-untracked-cache", &untracked_cache,
@@ -1176,6 +1186,9 @@ int cmd_update_index(int argc,
 		}
 	}
 	argc = parse_options_end(&ctx);
+
+	if ((!!convert_to_v5 + !!convert_from_v5 + !!compact_v5) > 1)
+		die(_("--convert-to-v5, --convert-from-v5, and --compact-v5 are mutually exclusive"));
 
 	getline_fn = nul_term_line ? strbuf_getline_nul : strbuf_getline_lf;
 	if (preferred_index_format) {
@@ -1303,6 +1316,26 @@ int cmd_update_index(int argc,
 		report(_("fsmonitor disabled"));
 	}
 
+	if (convert_to_v5) {
+		if (index_v5_convert_to(the_repository))
+			die(_("Unable to convert index to v5"));
+		goto out;
+	}
+
+	if (compact_v5) {
+		if (index_v5_compact_now(the_repository))
+			die(_("Unable to compact index v5"));
+		goto out;
+	}
+
+	if (convert_from_v5) {
+		if (index_v5_remove_files(the_repository))
+			die(_("Unable to remove index v5 files"));
+		if (the_repository->index->v5)
+			the_repository->index->v5->using_v5 = 0;
+		the_repository->index->cache_changed |= SOMETHING_CHANGED;
+	}
+
 	if (the_repository->index->cache_changed || force_write) {
 		if (newfd < 0) {
 			if (refresh_args.flags & REFRESH_QUIET)
@@ -1313,6 +1346,7 @@ int cmd_update_index(int argc,
 			die("Unable to write new index file");
 	}
 
+out:
 	rollback_lock_file(&lock_file);
 
 	return has_errors ? 1 : 0;
