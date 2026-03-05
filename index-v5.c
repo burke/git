@@ -135,6 +135,28 @@ static int v5_name_stage_compare(const char *name1, int len1, int stage1,
 	return 0;
 }
 
+static unsigned int v5_read_compat_index_version(const char *index_path)
+{
+	struct cache_header hdr;
+	int fd;
+
+	fd = open(index_path, O_RDONLY);
+	if (fd < 0)
+		return 0;
+	if (read_in_full(fd, &hdr, sizeof(hdr)) != sizeof(hdr)) {
+		close(fd);
+		return 0;
+	}
+	close(fd);
+
+	if (ntohl(hdr.hdr_signature) != CACHE_SIGNATURE)
+		return 0;
+	if (ntohl(hdr.hdr_version) < INDEX_FORMAT_LB ||
+	    ntohl(hdr.hdr_version) > INDEX_FORMAT_UB)
+		return 0;
+	return ntohl(hdr.hdr_version);
+}
+
 static int v5_verify_checksum(const void *data, size_t data_size,
 			      int skip_hash, const char *path)
 {
@@ -671,8 +693,6 @@ int should_use_index_v5(struct repository *repo, const char *path)
 
 	if (!repo || !repo->index_file || !path)
 		return 0;
-	if (fspathcmp(path, repo->index_file))
-		return 0;
 
 	canonical_index = xstrfmt("%s/index", repo->gitdir);
 	path_real = real_pathdup(path, 0);
@@ -921,8 +941,23 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 
 	istate->cache_nr = out;
 	istate->initialized = 1;
-	if (!istate->version)
-		istate->version = INDEX_FORMAT_UB;
+	if (!istate->version) {
+		unsigned int compat_version = 0;
+
+		if (istate->repo->settings.index_v5_dual_write)
+			compat_version = v5_read_compat_index_version(istate->repo->index_file);
+
+		if (!compat_version) {
+			compat_version = INDEX_FORMAT_LB;
+			for (i = 0; i < istate->cache_nr; i++) {
+				if (istate->cache[i]->ce_flags & CE_EXTENDED_FLAGS) {
+					compat_version = 3;
+					break;
+				}
+			}
+		}
+		istate->version = compat_version;
+	}
 
 	if (has_delta) {
 		istate->timestamp.sec = delta_st.st_mtime;
@@ -930,6 +965,13 @@ int index_v5_read(struct index_state *istate, const char *base_path,
 	} else {
 		istate->timestamp.sec = base_st.st_mtime;
 		istate->timestamp.nsec = ST_MTIME_NSEC(base_st);
+	}
+	if (istate->repo->settings.index_v5_dual_write) {
+		struct stat compat_st;
+		if (!stat(istate->repo->index_file, &compat_st)) {
+			istate->timestamp.sec = compat_st.st_mtime;
+			istate->timestamp.nsec = ST_MTIME_NSEC(compat_st);
+		}
 	}
 
 	v5->using_v5 = 1;
@@ -1063,9 +1105,16 @@ addition:
 static void v5_smudge_racy_entries(struct index_state *istate)
 {
 	uint32_t i;
+
 	for (i = 0; i < istate->cache_nr; i++) {
 		struct cache_entry *ce = istate->cache[i];
-		if (!ce_uptodate(ce) && is_racy_timestamp(istate, ce))
+		struct stat st;
+
+		if (ce_uptodate(ce) || !is_racy_timestamp(istate, ce))
+			continue;
+		if (lstat(ce->name, &st) < 0)
+			continue;
+		if (ie_match_stat(istate, ce, &st, 0))
 			ce->ce_stat_data.sd_size = 0;
 	}
 }
@@ -1357,8 +1406,10 @@ int index_v5_write(struct index_state *istate, unsigned flags)
 
 	if (flags & COMMIT_LOCK)
 		ret = commit_lock_file(&delta_lock);
-	else
-		ret = close_lock_file_gently(&delta_lock);
+	else {
+		rollback_lock_file(&delta_lock);
+		ret = 0;
+	}
 
 out:
 	if (ret)

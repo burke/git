@@ -3417,6 +3417,32 @@ enum index_write_strategy {
 	WRITE_STRATEGY_SPLIT_INDEX_WITH_SHARED,
 };
 
+static int validate_index_entries_for_v5_write(struct index_state *istate)
+{
+	static const char msg[] = "cache entry has null sha1: %s";
+	static int allow = -1;
+	int err = 0;
+	int i;
+
+	if (allow < 0)
+		allow = git_env_bool("GIT_ALLOW_NULL_SHA1", 0);
+
+	for (i = 0; i < istate->cache_nr; i++) {
+		struct cache_entry *ce = istate->cache[i];
+		if (ce->ce_flags & CE_REMOVE)
+			continue;
+		if (!is_null_oid(&ce->oid))
+			continue;
+
+		if (allow)
+			warning(msg, ce->name);
+		else
+			err = error(msg, ce->name);
+	}
+
+	return err;
+}
+
 static enum index_write_strategy choose_write_strategy(struct index_state *istate,
 					      int test_split_index_env)
 {
@@ -3452,6 +3478,8 @@ int write_locked_index(struct index_state *istate, struct lock_file *lock,
 	int new_shared_index, ret, test_split_index_env;
 	enum index_write_strategy strategy;
 	struct split_index *si = istate->split_index;
+	char *locked_path;
+	int use_v5;
 
 	if (git_env_bool("GIT_TEST_CHECK_CACHE_TREE", 0) &&
 	    cache_tree_verify(the_repository, istate) < 0)
@@ -3466,11 +3494,33 @@ int write_locked_index(struct index_state *istate, struct lock_file *lock,
 	if (istate->fsmonitor_last_update)
 		fill_fsmonitor_bitmap(istate);
 
+	locked_path = get_locked_file_path(lock);
+	use_v5 = !alternate_index_output &&
+		should_use_index_v5(istate->repo, locked_path);
 	prepare_repo_settings(istate->repo);
-	if (!alternate_index_output &&
-	    should_use_index_v5(istate->repo, istate->repo->index_file) &&
-	    istate->v5 && istate->v5->using_v5) {
-		ret = index_v5_write(istate, flags);
+	if (use_v5) {
+		if (!(flags & COMMIT_LOCK)) {
+			if (istate->v5 && istate->v5->using_v5) {
+				ret = index_v5_remove_files(istate->repo);
+				if (ret)
+					goto out;
+				istate->v5->using_v5 = 0;
+			}
+			goto write_v4_only;
+		}
+
+		if (validate_index_entries_for_v5_write(istate)) {
+			ret = -1;
+			goto out;
+		}
+
+		if (istate->v5 && !istate->v5->using_v5)
+			goto write_v4_only;
+
+		if (istate->v5 && istate->v5->using_v5)
+			ret = index_v5_write(istate, flags);
+		else
+			ret = index_v5_convert_to(istate->repo);
 		if (ret)
 			goto out;
 
@@ -3483,6 +3533,8 @@ int write_locked_index(struct index_state *istate, struct lock_file *lock,
 					    ~WRITE_SPLIT_INDEX_EXTENSION);
 		goto out;
 	}
+
+write_v4_only:
 
 	test_split_index_env = git_env_bool("GIT_TEST_SPLIT_INDEX", 0);
 	strategy = choose_write_strategy(istate, test_split_index_env);
@@ -3531,6 +3583,7 @@ int write_locked_index(struct index_state *istate, struct lock_file *lock,
 	}
 
 out:
+	free(locked_path);
 	if (flags & COMMIT_LOCK)
 		rollback_lock_file(lock);
 	return ret;

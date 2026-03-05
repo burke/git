@@ -49,4 +49,77 @@ test_expect_success 'canonical GIT_INDEX_FILE keeps v5 active' '
 	)
 '
 
+test_expect_success 'v5 rejects split-index enablement' '
+	git init split-v5 &&
+	(
+		cd split-v5 &&
+		echo one >one &&
+		git add one &&
+		git commit -m one >/dev/null &&
+		git update-index --convert-to-v5 &&
+		git config index.useV5 true &&
+		test_must_fail git update-index --split-index 2>err &&
+		grep "cannot use split index with index v5" err
+	)
+'
+
+test_expect_success 'v5 round-trips intent-to-add entries' '
+	git init ita-v5 &&
+	(
+		cd ita-v5 &&
+		echo one >one &&
+		git add one &&
+		git commit -m one >/dev/null &&
+		git update-index --convert-to-v5 &&
+		git config index.useV5 true &&
+		touch ita &&
+		git add -N ita &&
+		empty=$(git hash-object --stdin </dev/null) &&
+		git ls-files --stage ita >out &&
+		grep "100644 $empty 0[[:space:]]*ita" out &&
+		git status --short -- ita >status &&
+		test_cmp - status <<-\EOF
+		 A ita
+		EOF
+	)
+'
+
+test_expect_success 'v5 round-trips skip-worktree entries' '
+	git init skip-v5 &&
+	(
+		cd skip-v5 &&
+		echo keep >keep &&
+		git add keep &&
+		git commit -m keep >/dev/null &&
+		git update-index --convert-to-v5 &&
+		git config index.useV5 true &&
+		git update-index --skip-worktree keep &&
+		git ls-files -t keep >out &&
+		test_cmp - out <<-\EOF
+		S keep
+		EOF
+	)
+'
+
+test_expect_success 'v5 handles unmerged entries' '
+	git init unmerged-v5 &&
+	(
+		cd unmerged-v5 &&
+		echo base >file &&
+		git add file &&
+		git commit -m base >/dev/null &&
+		git checkout -b side >/dev/null &&
+		echo side >file &&
+		git commit -am side >/dev/null &&
+		git checkout - >/dev/null &&
+		echo main >file &&
+		git commit -am main >/dev/null &&
+		git update-index --convert-to-v5 &&
+		git config index.useV5 true &&
+		test_must_fail git merge side >/dev/null 2>err &&
+		git ls-files -u file >u &&
+		test_line_count = 3 u
+	)
+'
+
 test_done
